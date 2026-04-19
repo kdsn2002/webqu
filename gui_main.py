@@ -17,7 +17,43 @@ from PyQt6.QtGui import QColor, QBrush, QFont
 from db_manager import TaskDBManager, TaskPayload, Task, PageMaterial, ExportMeta
 
 # =================================================================
-# 后台工作者 1：网络 API (现在主要服务于【采集结果】页)
+# API 历史记录查看器 (恢复)
+# =================================================================
+class HistoryDialog(QDialog):
+    def __init__(self, db_manager, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("🗄️ API 解析历史记录")
+        self.resize(800, 500)
+        self.db = db_manager
+        self.history_data = self.db.get_api_history()
+
+        layout = QHBoxLayout(self)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.list_widget = QListWidget()
+        for item in self.history_data:
+            self.list_widget.addItem(f"[{item['id']}] {item['time']}")
+        self.list_widget.currentRowChanged.connect(self.on_select)
+        
+        right_panel = QWidget()
+        right_lay = QVBoxLayout(right_panel)
+        self.text_edit = QTextEdit()
+        self.text_edit.setReadOnly(True)
+        self.text_edit.setStyleSheet("font-family: Consolas; background: #f5f5f5;")
+        btn_copy = QPushButton("📋 复制选中的 JSON")
+        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text_edit.toPlainText()))
+        right_lay.addWidget(self.text_edit)
+        right_lay.addWidget(btn_copy)
+        
+        splitter.addWidget(self.list_widget)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([200, 600])
+        layout.addWidget(splitter)
+
+    def on_select(self, idx):
+        if idx >= 0: self.text_edit.setPlainText(self.history_data[idx]['result'])
+
+# =================================================================
+# 后台工作者 1：网络 API (服务于【采集结果】页)
 # =================================================================
 class ApiWorker(QThread):
     finished = pyqtSignal(bool, str, str) 
@@ -30,7 +66,6 @@ class ApiWorker(QThread):
 
     def run(self):
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        # 构建给 AI 的指令：要求它根据通过的控件和用户的提示词生成结果
         system_prompt = f"你是一个网页自动化专家。用户会提供一组已经过人工验收的控件 HTML 片段。请根据用户的【特定要求】生成最终的代码或选择器 JSON。\n要求：{self.user_prompt}"
         
         data = {
@@ -53,7 +88,7 @@ class ApiWorker(QThread):
             self.finished.emit(False, "网络失败", str(e))
 
 # =================================================================
-# 后台工作者 2：Playwright (保留高亮与拾取核心代码)
+# 后台工作者 2：Playwright
 # =================================================================
 class PlaywrightWorker(QThread):
     status_updated = pyqtSignal(str, str); element_captured = pyqtSignal(str, str)
@@ -89,9 +124,15 @@ class PlaywrightWorker(QThread):
                                 page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=True; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
                             elif act == "FREEZE_PAGE":
                                 page.evaluate("if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()")
+                            elif act == "CRAWL_UP":
+                                try:
+                                    html = page.evaluate(cmd[1])
+                                    self.parent_crawled.emit(html or "未找到节点")
+                                except Exception:
+                                    self.status_updated.emit("抓取父节点失败", "red")
                         except queue.Empty: page.wait_for_timeout(50)
                 except Exception as e: self.status_updated.emit(f"❌ 端口未开启", "red")
-        except Exception as e: self.status_updated.emit(f"Playwright 崩溃", "red")
+        except Exception as e: self.status_updated.emit(f"Playwright 崩溃: {str(e)}", "red")
 
 # =================================================================
 # 主控制台 GUI (五车间版)
@@ -104,24 +145,27 @@ class WebTiquConsole(QMainWindow):
         self.db = TaskDBManager()
         self.payload = self.db.load_payload(self.db.get_last_active_site())
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
+        self.preview_dialog = None
         self.init_ui(); self.refresh_lists(); self.start_worker()
 
     def start_worker(self):
         self.worker = PlaywrightWorker()
         self.worker.status_updated.connect(lambda t,c: [self.status_label.setText(t), self.status_label.setStyleSheet(f"color:{c}")])
         self.worker.element_captured.connect(self.on_captured)
+        self.worker.parent_crawled.connect(self.on_parent_crawled)
+        self.worker.test_result.connect(self.on_test_result)
         self.worker.start()
 
     def init_ui(self):
         container = QWidget(); self.setCentralWidget(container)
         main_layout = QVBoxLayout(container)
 
-        # 顶部工具栏 (保留原有功能)
+        # 顶部工具栏 (移除了导入 JSON，移到了批量采集里)
         top_lay = QHBoxLayout()
         self.btn_chrome = QPushButton("🚀 启动 Chrome"); self.btn_chrome.clicked.connect(self.launch_chrome)
-        self.btn_import = QPushButton("📋 导入 JSON"); self.btn_import.clicked.connect(self.import_json)
+        self.btn_history = QPushButton("🗄️ API 历史"); self.btn_history.clicked.connect(self.open_history)
         self.btn_api = QPushButton("⚙️ API 配置"); self.btn_api.clicked.connect(self.open_api_settings)
-        top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_import); top_lay.addWidget(self.btn_api)
+        top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
         main_layout.addLayout(top_lay)
 
         # 核心：五大车间标签
@@ -145,12 +189,33 @@ class WebTiquConsole(QMainWindow):
     def init_collect_tab(self, parent, status_filter):
         lay = QVBoxLayout(parent)
         tool_lay = QHBoxLayout()
+        
+        # 【重要修复】：把导入 JSON 放进批量采集标签里
+        if status_filter == "pending_batch":
+            btn_import = QPushButton("📋 导入 JSON (追加)")
+            btn_import.setStyleSheet("background-color: #ffe0b2; font-weight: bold;")
+            btn_import.clicked.connect(self.import_json)
+            tool_lay.addWidget(btn_import)
+            
         btn_add = QPushButton("➕ 手动新增"); btn_add.clicked.connect(self.add_manual_task)
         btn_del = QPushButton("🗑️ 删选中"); btn_del.clicked.connect(self.batch_delete_tasks)
-        tool_lay.addWidget(btn_add); tool_lay.addWidget(btn_del); lay.addLayout(tool_lay)
+        
+        # 绑定清空选中事件，用于触发新建
+        table = QTableWidget(0, 6)
+        btn_deselect = QPushButton("⨂ 取消高亮行 (进入新增模式)")
+        btn_deselect.clicked.connect(lambda: table.clearSelection())
+        
+        tool_lay.addWidget(btn_add); tool_lay.addWidget(btn_del); tool_lay.addWidget(btn_deselect)
+        lay.addLayout(tool_lay)
 
-        table = QTableWidget(0, 6); table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "查", "改", "删"])
+        table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "查", "改", "删"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        table.setColumnWidth(0, 30); table.setColumnWidth(1, 30); table.setColumnWidth(2, 400)
+        table.setColumnWidth(3, 40); table.setColumnWidth(4, 40); table.setColumnWidth(5, 40)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.verticalHeader().setVisible(False)
+        table.itemChanged.connect(lambda item: self.on_table_item_changed(item, table))
         lay.addWidget(table)
         
         # 按钮：去验收 (不涉及 AI)
@@ -159,64 +224,108 @@ class WebTiquConsole(QMainWindow):
         btn_go.clicked.connect(lambda: self.move_tasks_status(status_filter, "verifying"))
         lay.addWidget(btn_go)
         
-        # 保存 table 引用以便刷新
+        # 动态保存 table 引用以便刷新时调用
         setattr(self, f"table_{status_filter}", table)
 
     def init_verify_tab(self):
         lay = QVBoxLayout(self.tab_verify)
         self.table_verify = QTableWidget(0, 5); self.table_verify.setHorizontalHeaderLabels(["态", "节点信息", "🧪 测试", "✅ 通过", "❌ 问题"])
+        self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table_verify.setColumnWidth(0, 30); self.table_verify.setColumnWidth(1, 400)
+        self.table_verify.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_verify.verticalHeader().setVisible(False)
         lay.addWidget(self.table_verify)
 
     def init_result_tab(self):
         lay = QVBoxLayout(self.tab_result)
         self.table_passed = QTableWidget(0, 3); self.table_passed.setHorizontalHeaderLabels(["☑", "控件名", "角色/类型"])
+        self.table_passed.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table_passed.setColumnWidth(0, 30); self.table_passed.setColumnWidth(1, 300)
+        self.table_passed.verticalHeader().setVisible(False)
         lay.addWidget(self.table_passed)
         
-        # AI 加工区
         lay.addWidget(QLabel("📝 最终 AI 加工提示词 (例如：请帮我生成 Playwright 的 Python 查找代码):"))
         self.edit_prompt = QTextEdit(); self.edit_prompt.setMaximumHeight(80); lay.addWidget(self.edit_prompt)
         
-        btn_ai = QPushButton("🤖 呼叫 DeepSeek 生成最终结果"); btn_ai.setStyleSheet("background-color: #e1bee7; font-weight: bold;")
+        btn_ai = QPushButton("🤖 呼叫 DeepSeek 生成最终结果"); btn_ai.setStyleSheet("background-color: #e1bee7; font-weight: bold; padding: 10px;")
         btn_ai.clicked.connect(self.call_final_ai)
         lay.addWidget(btn_ai)
 
     # ---------------- 业务流转逻辑 ----------------
     def refresh_lists(self):
-        for t in [self.table_pending, self.table_problem, self.table_verify, self.table_passed, self.table_pending_batch]:
-            t.setRowCount(0); t.blockSignals(True)
+        tables = [
+            getattr(self, "table_pending", None), 
+            getattr(self, "table_problem", None), 
+            self.table_verify, 
+            self.table_passed, 
+            getattr(self, "table_pending_batch", None)
+        ]
+        
+        for t in tables:
+            if t: 
+                t.blockSignals(True)
+                t.setRowCount(0)
         
         for t in self.payload.tasks:
             info = f"{t.name}\n({t.hint})"
-            if t.status == "pending": self._add_row(self.table_pending, t, info)
-            elif t.status == "problem": self._add_row(self.table_problem, t, info)
+            if t.status == "pending" and getattr(self, "table_pending", None): self._add_row(self.table_pending, t, info)
+            elif t.status == "problem" and getattr(self, "table_problem", None): self._add_row(self.table_problem, t, info)
             elif t.status == "verifying": self._add_row_verify(t, info)
             elif t.status == "passed": self._add_row_passed(t)
-            elif t.status == "pending_batch": self._add_row(self.table_pending_batch, t, info)
+            elif t.status == "pending_batch" and getattr(self, "table_pending_batch", None): self._add_row(self.table_pending_batch, t, info)
 
-        for t in [self.table_pending, self.table_problem, self.table_verify, self.table_passed, self.table_pending_batch]:
-            t.blockSignals(False); t.resizeRowsToContents()
+        for t in tables:
+            if t: 
+                t.resizeRowsToContents()
+                t.blockSignals(False)
 
     def _add_row(self, table, t, info):
         r = table.rowCount(); table.insertRow(r)
-        chk = QTableWidgetItem(); chk.setCheckState(Qt.CheckState.Checked if t.checked else Qt.CheckState.Unchecked)
-        table.setItem(r, 0, chk); table.setItem(r, 1, QTableWidgetItem("🟢" if t.raw_path else "⚪"))
+        chk = QTableWidgetItem(); chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        chk.setCheckState(Qt.CheckState.Checked if t.checked else Qt.CheckState.Unchecked)
+        table.setItem(r, 0, chk); 
+        
+        st_item = QTableWidgetItem("🟢" if t.raw_path else "⚪")
+        st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        table.setItem(r, 1, st_item)
+        
         table.setItem(r, 2, QTableWidgetItem(info))
-        # 绑定 ID 到隐藏数据
-        table.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
+        table.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id) # 隐式存储 ID
+        
+        btn_view = QPushButton("查"); btn_view.clicked.connect(lambda chk, tid=t.id: self.show_preview_by_id(tid)); table.setCellWidget(r, 3, btn_view)
+        btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); table.setCellWidget(r, 4, btn_edit)
+        btn_del = QPushButton("删"); btn_del.setStyleSheet("color: red;"); btn_del.clicked.connect(lambda chk, tid=t.id: self.delete_task_by_id(tid)); table.setCellWidget(r, 5, btn_del)
 
     def _add_row_verify(self, t, info):
         r = self.table_verify.rowCount(); self.table_verify.insertRow(r)
-        self.table_verify.setItem(r, 0, QTableWidgetItem("🔍")); self.table_verify.setItem(r, 1, QTableWidgetItem(info))
-        btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda: self.test_captured_node(t.id)); self.table_verify.setCellWidget(r, 2, btn_t)
-        btn_p = QPushButton("✅"); btn_p.clicked.connect(lambda: self.update_single_status(t.id, "passed")); self.table_verify.setCellWidget(r, 3, btn_p)
-        btn_f = QPushButton("❌"); btn_f.clicked.connect(lambda: self.update_single_status(t.id, "problem")); self.table_verify.setCellWidget(r, 4, btn_f)
+        st_item = QTableWidgetItem("🔍"); st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table_verify.setItem(r, 0, st_item)
+        
+        self.table_verify.setItem(r, 1, QTableWidgetItem(info))
+        self.table_verify.item(r, 1).setData(Qt.ItemDataRole.UserRole, t.id)
+        
+        btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda chk, tid=t.id: self.test_captured_node(tid)); self.table_verify.setCellWidget(r, 2, btn_t)
+        btn_p = QPushButton("✅"); btn_p.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "passed")); self.table_verify.setCellWidget(r, 3, btn_p)
+        btn_f = QPushButton("❌"); btn_f.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "problem")); self.table_verify.setCellWidget(r, 4, btn_f)
 
     def _add_row_passed(self, t):
         r = self.table_passed.rowCount(); self.table_passed.insertRow(r)
-        chk = QTableWidgetItem(); chk.setCheckState(Qt.CheckState.Checked)
-        self.table_passed.setItem(r, 0, chk); self.table_passed.setItem(r, 1, QTableWidgetItem(t.name))
+        chk = QTableWidgetItem(); chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        chk.setCheckState(Qt.CheckState.Checked) # 默认全选
+        self.table_passed.setItem(r, 0, chk)
+        
+        self.table_passed.setItem(r, 1, QTableWidgetItem(t.name))
         self.table_passed.setItem(r, 2, QTableWidgetItem(f"{t.type}/{t.role}"))
         self.table_passed.item(r, 1).setData(Qt.ItemDataRole.UserRole, t.id)
+
+    def on_table_item_changed(self, item, table):
+        if item.column() == 0:
+            task_id = table.item(item.row(), 2).data(Qt.ItemDataRole.UserRole)
+            for t in self.payload.tasks:
+                if t.id == task_id:
+                    t.checked = (item.checkState() == Qt.CheckState.Checked)
+                    self.db.save_payload(self.payload)
+                    break
 
     def update_single_status(self, tid, stat):
         for t in self.payload.tasks:
@@ -237,39 +346,201 @@ class WebTiquConsole(QMainWindow):
                 checked_ids.append(self.table_passed.item(i, 1).data(Qt.ItemDataRole.UserRole))
         
         tasks = [t for t in self.payload.tasks if t.id in checked_ids]
-        if not tasks: return QMessageBox.warning(self, "未勾选", "请先勾选需要处理的通过控件")
+        if not tasks: return QMessageBox.warning(self, "未勾选", "请先在结果列表中勾选需要处理的控件")
+        
+        prompt = self.edit_prompt.toPlainText().strip()
+        if not prompt: return QMessageBox.warning(self, "提示词为空", "请填写你要求 AI 加工的具体指令")
         
         settings = self.db.load_api_settings()
-        # 物理截断 HTML 防爆 Token
+        if not settings.get("api_key"): return QMessageBox.warning(self, "无 API Key", "请先配置 API！")
+
         for t in tasks: t.raw_html = t.raw_html[:2500] 
         
-        self.api_thread = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], self.edit_prompt.toPlainText(), json.dumps([asdict(t) for t in tasks]))
+        self.update_status(f"🤖 呼叫 AI 进行终极加工...", "purple")
+        self.api_thread = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], prompt, json.dumps([asdict(t) for t in tasks]))
         self.api_thread.finished.connect(self.on_ai_final)
         self.api_thread.start()
 
     def on_ai_final(self, success, msg, content):
         if success:
             QApplication.clipboard().setText(content)
-            QMessageBox.information(self, "AI 生成完毕", "结果已存入剪贴板！")
-        else: QMessageBox.critical(self, "AI 失败", msg)
+            self.update_status("✅ AI 终极加工成功！", "green")
+            QMessageBox.information(self, "AI 生成完毕", "结果已存入剪贴板！\n可点击上方【历史记录】随时查看。")
+        else: 
+            self.update_status("❌ AI 请求失败", "red")
+            QMessageBox.critical(self, "AI 失败", msg)
 
-    # --- 辅助方法 (一刀不剪保留核心逻辑) ---
-    def launch_chrome(self): subprocess.Popen([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--remote-debugging-port=9222", "--user-data-dir=C:\\selenum\\AutomationProfile"])
+    # ---------------- 完整恢复的辅助功能 (一刀不剪) ----------------
+    def launch_chrome(self): 
+        subprocess.Popen([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--remote-debugging-port=9222", "--user-data-dir=C:\\selenum\\AutomationProfile"])
+
     def toggle_picker(self, v): self.worker.cmd_queue.put(("TOGGLE_PICK", v))
     def toggle_freeze(self, v): self.worker.cmd_queue.put(("FREEZE_PAGE", v))
-    def test_captured_node(self, tid): # 暂存逻辑：验收时高亮显示
-        pass 
-    def on_captured(self, tag, html):
-        idx = len(self.payload.tasks) + 1
-        stat = "pending" if self.tabs.currentIndex() == 0 else "pending_batch"
-        if self.tabs.currentIndex() == 2: stat = "problem"
-        self.payload.tasks.append(Task(id=str(time.time()), name=f"新捕获_{idx}", hint=tag, raw_path=tag, raw_html=html, status=stat))
+    
+    def test_captured_node(self, tid):
+        t = next((x for x in self.payload.tasks if x.id == tid), None)
+        if t and t.final_selector:
+            self.worker.cmd_queue.put(("TEST_SELECTOR", t.final_selector))
+        elif t and t.raw_path:
+            # 如果没有 final_selector，尝试用 raw_path 测试一下
+            self.worker.cmd_queue.put(("TEST_SELECTOR", t.raw_path))
+        else:
+            QMessageBox.warning(self, "警告", "该节点没有选择器或路径可供测试！")
+
+    def _get_active_table(self):
+        idx = self.tabs.currentIndex()
+        if idx == 0: return getattr(self, "table_pending", None), "pending"
+        elif idx == 2: return getattr(self, "table_problem", None), "problem"
+        elif idx == 4: return getattr(self, "table_pending_batch", None), "pending_batch"
+        return None, None
+
+    def on_captured(self, path, html):
+        table, stat = self._get_active_table()
+        if not table: return # 防止在验收或结果页拾取报错
+
+        current_row = table.currentRow()
+        if current_row >= 0:
+            target_id = table.item(current_row, 2).data(Qt.ItemDataRole.UserRole)
+            for t in self.payload.tasks:
+                if t.id == target_id:
+                    t.raw_path, t.raw_html, t.checked = path, html, True
+                    self.update_status(f"✅ 节点 '{t.name}' 已覆盖更新", "green")
+                    break
+        else:
+            idx = len(self.payload.tasks) + 1
+            self.payload.tasks.append(Task(id=f"dyn_node_{time.time()}", name=f"新控件_{idx}", hint="", raw_path=path, raw_html=html, checked=True, status=stat))
+            self.update_status(f"➕ 追加新控件到当前车间", "green")
+
         self.db.save_payload(self.payload); self.refresh_lists()
-    def import_json(self): # 智能追加逻辑
-        pass
-    def add_manual_task(self): pass
-    def batch_delete_tasks(self): pass
-    def open_api_settings(self): pass
+
+    def import_json(self):
+        text = QApplication.clipboard().text()
+        try:
+            data = json.loads(text)
+            imported_tasks = []
+            if isinstance(data, dict) and 'tasks' in data: imported_tasks = data.get('tasks', [])
+            elif isinstance(data, list): imported_tasks = data
+            elif isinstance(data, dict) and ('id' in data or 'name' in data): imported_tasks = [data]
+            else: raise ValueError("JSON 结构无法识别")
+
+            count = 0
+            for t_dict in imported_tasks:
+                # 【强行归类】：从批量采集页导入的，统统设置为 pending_batch
+                new_task = Task(
+                    id=t_dict.get('id', f'imp_node_{int(time.time()*1000)}_{count}'),
+                    name=t_dict.get('name', '未命名'),
+                    hint=t_dict.get('hint', ''),
+                    raw_path=t_dict.get('raw_path', ''),
+                    raw_html=t_dict.get('raw_html', ''),
+                    final_selector=t_dict.get('final_selector', '').strip(),
+                    status="pending_batch", # 强行流转
+                    note=t_dict.get('note', ''),
+                    checked=t_dict.get('checked', True),
+                    type=t_dict.get('type', 'unknown'),
+                    role=t_dict.get('role', 'unknown'),
+                    verify_mode=t_dict.get('verify_mode', 'locate_only')
+                )
+                self.payload.tasks.append(new_task)
+                count += 1
+            self.db.save_payload(self.payload)
+            self.refresh_lists()
+            QMessageBox.information(self, "成功", f"成功追加 {count} 个节点到批量采集区！")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"剪贴板无有效 JSON 或解析失败:\n{str(e)}")
+
+    def add_manual_task(self):
+        _, stat = self._get_active_table()
+        if not stat: stat = "pending"
+        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="unknown", role="unknown", verify_mode="locate_only", status=stat)
+        self._show_task_form(new_task, is_new=True)
+
+    def edit_task_by_id(self, task_id):
+        task = next((t for t in self.payload.tasks if t.id == task_id), None)
+        if task: self._show_task_form(task)
+
+    def _show_task_form(self, task, is_new=False):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("✏️ 节点高级编辑" if not is_new else "➕ 添加新节点")
+        lay = QFormLayout(dlg)
+        e_name = QLineEdit(task.name); e_hint = QLineEdit(task.hint)
+        e_type = QLineEdit(task.type); e_role = QLineEdit(task.role)
+        e_sel = QLineEdit(task.final_selector) # 允许手动编辑选择器
+        
+        e_verify = QComboBox(); v_modes = ["locate_only", "read_text", "input_text", "click_only", "click_and_state", "state_watch"]
+        e_verify.addItems(v_modes); e_verify.setCurrentText(task.verify_mode)
+        
+        lay.addRow("名字 (必填):", e_name); lay.addRow("解释/备注:", e_hint)
+        lay.addRow("Type (类型):", e_type); lay.addRow("Role (角色):", e_role)
+        lay.addRow("Selector (选择器):", e_sel); lay.addRow("Verify (验法):", e_verify)
+        
+        btn_save = QPushButton("保存")
+        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.text(), e_role.text(), e_verify.currentText(), e_sel.text(), is_new), dlg.accept()])
+        lay.addRow("", btn_save); dlg.exec()
+
+    def _save_form(self, task, name, hint, typ, role, verify, sel, is_new):
+        if not name.strip(): return QMessageBox.warning(self, "错误", "名字不能为空！")
+        task.name, task.hint, task.type, task.role, task.verify_mode, task.final_selector = name.strip(), hint.strip(), typ.strip(), role.strip(), verify.strip(), sel.strip()
+        if is_new: self.payload.tasks.append(task)
+        self.db.save_payload(self.payload); self.refresh_lists()
+
+    def delete_task_by_id(self, task_id):
+        if QMessageBox.question(self, "确认删除", "确认删除该节点吗？") == QMessageBox.StandardButton.Yes:
+            self.payload.tasks = [t for t in self.payload.tasks if t.id != task_id]
+            self.db.save_payload(self.payload); self.refresh_lists()
+
+    def batch_delete_tasks(self):
+        _, stat = self._get_active_table()
+        if not stat: return
+        to_del = [t for t in self.payload.tasks if t.checked and t.status == stat]
+        if not to_del: return QMessageBox.warning(self, "提示", "当前车间没有勾选任何节点！")
+        if QMessageBox.question(self, "确认删除", f"删除这 {len(to_del)} 个节点？") == QMessageBox.StandardButton.Yes:
+            self.payload.tasks = [t for t in self.payload.tasks if not (t.checked and t.status == stat)]
+            self.db.save_payload(self.payload); self.refresh_lists()
+
+    def show_preview_by_id(self, task_id):
+        task = next((t for t in self.payload.tasks if t.id == task_id), None)
+        if not task or not task.raw_path: return QMessageBox.warning(self, "为空", "无采集代码！")
+        self.preview_dialog = QDialog(self)
+        self.preview_dialog.setWindowTitle(f"预览 - {task.name}")
+        lay = QVBoxLayout(self.preview_dialog)
+        edit = QTextEdit(task.raw_html); edit.setReadOnly(True); lay.addWidget(edit)
+        btn_up = QPushButton("↑ 向上爬一层"); btn_up.clicked.connect(lambda: self.crawl_up(task)); lay.addWidget(btn_up)
+        self.preview_dialog.exec()
+
+    def crawl_up(self, task):
+        task.raw_path += "/.."
+        js = f"document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue.outerHTML"
+        self.worker.cmd_queue.put(("CRAWL_UP", js))
+        self._current_preview_task = task
+
+    def on_parent_crawled(self, html):
+        if self.preview_dialog: self.preview_dialog.accept()
+        task = getattr(self, "_current_preview_task", None)
+        if task:
+            task.raw_html = html[:3000] + "...(截断)" if len(html) > 3000 else html
+            self.db.save_payload(self.payload); self.show_preview_by_id(task.id)
+
+    def open_api_settings(self):
+        settings = self.db.load_api_settings()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("⚙️ API 配置与测试")
+        lay = QFormLayout(dialog)
+        ek, eu, em = QLineEdit(settings.get('api_key', '')), QLineEdit(settings.get('base_url', '')), QLineEdit(settings.get('model_name', ''))
+        ek.setEchoMode(QLineEdit.EchoMode.Password)
+        lay.addRow("API Key:", ek); lay.addRow("Base URL:", eu); lay.addRow("Model:", em)
+        bt, bs = QPushButton("测试接口"), QPushButton("💾 保存配置")
+        bt.clicked.connect(lambda: self.test_api(ek.text(), eu.text(), em.text()))
+        bs.clicked.connect(lambda: [self.db.save_api_settings(ek.text(), eu.text(), em.text()), dialog.accept()])
+        lay.addRow(bt, bs); dialog.exec()
+
+    def test_api(self, key, url, model):
+        try:
+            resp = requests.post(url.strip().rstrip('/') + '/chat/completions', headers={"Authorization": f"Bearer {key.strip()}"}, json={"model": model.strip(), "messages": [{"role": "user", "content": "你好，请回复OK"}]}, timeout=10)
+            if resp.status_code == 200: QMessageBox.information(self, "成功", "通讯正常！")
+            else: QMessageBox.critical(self, "失败", f"状态码: {resp.status_code}")
+        except Exception as e: QMessageBox.critical(self, "异常", str(e))
+        
+    def open_history(self): HistoryDialog(self.db, self).exec()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv); win = WebTiquConsole(); win.show(); sys.exit(app.exec())
