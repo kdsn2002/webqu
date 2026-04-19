@@ -17,7 +17,7 @@ from PyQt6.QtGui import QColor, QBrush, QFont
 from db_manager import TaskDBManager, TaskPayload, Task, PageMaterial, ExportMeta
 
 # =================================================================
-# API 历史记录查看器 (恢复)
+# API 历史记录查看器
 # =================================================================
 class HistoryDialog(QDialog):
     def __init__(self, db_manager, parent=None):
@@ -53,7 +53,7 @@ class HistoryDialog(QDialog):
         if idx >= 0: self.text_edit.setPlainText(self.history_data[idx]['result'])
 
 # =================================================================
-# 后台工作者 1：网络 API (服务于【采集结果】页)
+# 后台工作者 1：网络 API (主要服务于【采集结果】页)
 # =================================================================
 class ApiWorker(QThread):
     finished = pyqtSignal(bool, str, str) 
@@ -150,17 +150,30 @@ class WebTiquConsole(QMainWindow):
 
     def start_worker(self):
         self.worker = PlaywrightWorker()
-        self.worker.status_updated.connect(lambda t,c: [self.status_label.setText(t), self.status_label.setStyleSheet(f"color:{c}")])
+        self.worker.status_updated.connect(self.update_status)
         self.worker.element_captured.connect(self.on_captured)
         self.worker.parent_crawled.connect(self.on_parent_crawled)
         self.worker.test_result.connect(self.on_test_result)
         self.worker.start()
 
+    # 【修复：补充遗漏的底层状态更新辅助方法】
+    def update_status(self, text, color):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+
+    # 【修复：补充遗漏的测试回调方法】
+    def on_test_result(self, success, msg):
+        if success:
+            self.update_status(msg, "green")
+        else:
+            self.update_status(msg, "red")
+            QMessageBox.warning(self, "高亮失败", msg)
+
     def init_ui(self):
         container = QWidget(); self.setCentralWidget(container)
         main_layout = QVBoxLayout(container)
 
-        # 顶部工具栏 (移除了导入 JSON，移到了批量采集里)
+        # 顶部工具栏
         top_lay = QHBoxLayout()
         self.btn_chrome = QPushButton("🚀 启动 Chrome"); self.btn_chrome.clicked.connect(self.launch_chrome)
         self.btn_history = QPushButton("🗄️ API 历史"); self.btn_history.clicked.connect(self.open_history)
@@ -190,7 +203,6 @@ class WebTiquConsole(QMainWindow):
         lay = QVBoxLayout(parent)
         tool_lay = QHBoxLayout()
         
-        # 【重要修复】：把导入 JSON 放进批量采集标签里
         if status_filter == "pending_batch":
             btn_import = QPushButton("📋 导入 JSON (追加)")
             btn_import.setStyleSheet("background-color: #ffe0b2; font-weight: bold;")
@@ -200,7 +212,6 @@ class WebTiquConsole(QMainWindow):
         btn_add = QPushButton("➕ 手动新增"); btn_add.clicked.connect(self.add_manual_task)
         btn_del = QPushButton("🗑️ 删选中"); btn_del.clicked.connect(self.batch_delete_tasks)
         
-        # 绑定清空选中事件，用于触发新建
         table = QTableWidget(0, 6)
         btn_deselect = QPushButton("⨂ 取消高亮行 (进入新增模式)")
         btn_deselect.clicked.connect(lambda: table.clearSelection())
@@ -218,13 +229,11 @@ class WebTiquConsole(QMainWindow):
         table.itemChanged.connect(lambda item: self.on_table_item_changed(item, table))
         lay.addWidget(table)
         
-        # 按钮：去验收 (不涉及 AI)
         btn_go = QPushButton("🔍 采集完成 -> 送往验收")
         btn_go.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 10px;")
         btn_go.clicked.connect(lambda: self.move_tasks_status(status_filter, "verifying"))
         lay.addWidget(btn_go)
         
-        # 动态保存 table 引用以便刷新时调用
         setattr(self, f"table_{status_filter}", table)
 
     def init_verify_tab(self):
@@ -346,7 +355,7 @@ class WebTiquConsole(QMainWindow):
                 checked_ids.append(self.table_passed.item(i, 1).data(Qt.ItemDataRole.UserRole))
         
         tasks = [t for t in self.payload.tasks if t.id in checked_ids]
-        if not tasks: return QMessageBox.warning(self, "未勾选", "请先在结果列表中勾选需要处理的控件")
+        if not tasks: return QMessageBox.warning(self, "未勾选", "请先勾选需要处理的通过控件")
         
         prompt = self.edit_prompt.toPlainText().strip()
         if not prompt: return QMessageBox.warning(self, "提示词为空", "请填写你要求 AI 加工的具体指令")
@@ -370,7 +379,7 @@ class WebTiquConsole(QMainWindow):
             self.update_status("❌ AI 请求失败", "red")
             QMessageBox.critical(self, "AI 失败", msg)
 
-    # ---------------- 完整恢复的辅助功能 (一刀不剪) ----------------
+    # ---------------- 完整辅助功能 ----------------
     def launch_chrome(self): 
         subprocess.Popen([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--remote-debugging-port=9222", "--user-data-dir=C:\\selenum\\AutomationProfile"])
 
@@ -396,7 +405,7 @@ class WebTiquConsole(QMainWindow):
 
     def on_captured(self, path, html):
         table, stat = self._get_active_table()
-        if not table: return # 防止在验收或结果页拾取报错
+        if not table: return 
 
         current_row = table.currentRow()
         if current_row >= 0:
@@ -425,7 +434,6 @@ class WebTiquConsole(QMainWindow):
 
             count = 0
             for t_dict in imported_tasks:
-                # 【强行归类】：从批量采集页导入的，统统设置为 pending_batch
                 new_task = Task(
                     id=t_dict.get('id', f'imp_node_{int(time.time()*1000)}_{count}'),
                     name=t_dict.get('name', '未命名'),
@@ -433,7 +441,7 @@ class WebTiquConsole(QMainWindow):
                     raw_path=t_dict.get('raw_path', ''),
                     raw_html=t_dict.get('raw_html', ''),
                     final_selector=t_dict.get('final_selector', '').strip(),
-                    status="pending_batch", # 强行流转
+                    status="pending_batch", 
                     note=t_dict.get('note', ''),
                     checked=t_dict.get('checked', True),
                     type=t_dict.get('type', 'unknown'),
@@ -464,7 +472,7 @@ class WebTiquConsole(QMainWindow):
         lay = QFormLayout(dlg)
         e_name = QLineEdit(task.name); e_hint = QLineEdit(task.hint)
         e_type = QLineEdit(task.type); e_role = QLineEdit(task.role)
-        e_sel = QLineEdit(task.final_selector) # 允许手动编辑选择器
+        e_sel = QLineEdit(task.final_selector) 
         
         e_verify = QComboBox(); v_modes = ["locate_only", "read_text", "input_text", "click_only", "click_and_state", "state_watch"]
         e_verify.addItems(v_modes); e_verify.setCurrentText(task.verify_mode)
@@ -499,7 +507,7 @@ class WebTiquConsole(QMainWindow):
 
     def show_preview_by_id(self, task_id):
         task = next((t for t in self.payload.tasks if t.id == task_id), None)
-        if not task or not task.raw_path: return QMessageBox.warning(self, "为空", "无采集代码！")
+        if not task or not task.raw_path: return QMessageBox.warning(self, "为空", "无代码！")
         self.preview_dialog = QDialog(self)
         self.preview_dialog.setWindowTitle(f"预览 - {task.name}")
         lay = QVBoxLayout(self.preview_dialog)
