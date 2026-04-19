@@ -53,7 +53,7 @@ class HistoryDialog(QDialog):
         if idx >= 0: self.text_edit.setPlainText(self.history_data[idx]['result'])
 
 # =================================================================
-# 后台工作者 1：网络 API (主要服务于【采集结果】页)
+# 后台工作者 1：网络 API (服务于【采集结果】页)
 # =================================================================
 class ApiWorker(QThread):
     finished = pyqtSignal(bool, str, str) 
@@ -134,6 +134,10 @@ class PlaywrightWorker(QThread):
                 except Exception as e: self.status_updated.emit(f"❌ 端口未开启", "red")
         except Exception as e: self.status_updated.emit(f"Playwright 崩溃: {str(e)}", "red")
 
+    def stop(self):
+        self.running = False
+        self.wait()
+
 # =================================================================
 # 主控制台 GUI (五车间版)
 # =================================================================
@@ -156,12 +160,10 @@ class WebTiquConsole(QMainWindow):
         self.worker.test_result.connect(self.on_test_result)
         self.worker.start()
 
-    # 【修复：补充遗漏的底层状态更新辅助方法】
     def update_status(self, text, color):
         self.status_label.setText(text)
         self.status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
 
-    # 【修复：补充遗漏的测试回调方法】
     def on_test_result(self, success, msg):
         if success:
             self.update_status(msg, "green")
@@ -181,6 +183,15 @@ class WebTiquConsole(QMainWindow):
         top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
         main_layout.addLayout(top_lay)
 
+        # 项目信息区
+        header_lay = QHBoxLayout()
+        self.title_label = QLabel(f"项目: {self.payload.site_key}")
+        self.title_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.btn_switch_proj = QPushButton("📁 切换项目"); self.btn_switch_proj.clicked.connect(self.switch_project)
+        self.btn_clear = QPushButton("🔥 清空当前项目"); self.btn_clear.clicked.connect(self.clear_tasks); self.btn_clear.setStyleSheet("color: red;")
+        header_lay.addWidget(self.title_label); header_lay.addWidget(self.btn_switch_proj); header_lay.addStretch(); header_lay.addWidget(self.btn_clear)
+        main_layout.addLayout(header_lay)
+
         # 核心：五大车间标签
         self.tabs = QTabWidget(); main_layout.addWidget(self.tabs)
         
@@ -190,7 +201,9 @@ class WebTiquConsole(QMainWindow):
         self.tab_result = QWidget(); self.init_result_tab(); self.tabs.addTab(self.tab_result, "🏆 采集结果")
         self.tab_batch = QWidget(); self.init_collect_tab(self.tab_batch, "pending_batch"); self.tabs.addTab(self.tab_batch, "📦 批量采集")
 
-        # 底部控制 (全局共享)
+        self.tabs.currentChanged.connect(lambda idx: self.refresh_lists())
+
+        # 底部拾取控制区
         pick_lay = QHBoxLayout()
         self.btn_pick = QPushButton("⚪ 拾取开关：关"); self.btn_pick.setCheckable(True); self.btn_pick.toggled.connect(self.toggle_picker)
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
@@ -261,22 +274,27 @@ class WebTiquConsole(QMainWindow):
         lay.addWidget(btn_ai)
 
     # ---------------- 业务流转逻辑 ----------------
+    def switch_project(self):
+        name, ok = QInputDialog.getText(self, "切换/新建项目", "输入你想切换或新建的项目名称:", text=self.payload.site_key)
+        if ok and name.strip():
+            new_site = name.strip()
+            loaded = self.db.load_payload(new_site)
+            if loaded: self.payload = loaded
+            else: self.payload = TaskPayload(site_key=new_site, host="", page_url="", page_type="", tasks=[], page_material=PageMaterial(), export_meta=ExportMeta())
+            self.db.save_payload(self.payload); self.refresh_lists()
+            self.update_status(f"📁 已切换到项目: {new_site}", "blue")
+
     def refresh_lists(self):
         tables = [
-            getattr(self, "table_pending", None), 
-            getattr(self, "table_problem", None), 
-            self.table_verify, 
-            self.table_passed, 
-            getattr(self, "table_pending_batch", None)
+            getattr(self, "table_pending", None), getattr(self, "table_problem", None), 
+            self.table_verify, self.table_passed, getattr(self, "table_pending_batch", None)
         ]
         
         for t in tables:
-            if t: 
-                t.blockSignals(True)
-                t.setRowCount(0)
+            if t: t.blockSignals(True); t.setRowCount(0)
         
         for t in self.payload.tasks:
-            info = f"{t.name}\n({t.hint})"
+            info = f"【{t.name}】 ({getattr(t, 'collect_method', '未知')})\n类型:{t.type} | 角色:{t.role} | 验法:{t.verify_mode}\n备注:{t.hint}"
             if t.status == "pending" and getattr(self, "table_pending", None): self._add_row(self.table_pending, t, info)
             elif t.status == "problem" and getattr(self, "table_problem", None): self._add_row(self.table_problem, t, info)
             elif t.status == "verifying": self._add_row_verify(t, info)
@@ -284,22 +302,20 @@ class WebTiquConsole(QMainWindow):
             elif t.status == "pending_batch" and getattr(self, "table_pending_batch", None): self._add_row(self.table_pending_batch, t, info)
 
         for t in tables:
-            if t: 
-                t.resizeRowsToContents()
-                t.blockSignals(False)
+            if t: t.resizeRowsToContents(); t.blockSignals(False)
 
     def _add_row(self, table, t, info):
         r = table.rowCount(); table.insertRow(r)
         chk = QTableWidgetItem(); chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
         chk.setCheckState(Qt.CheckState.Checked if t.checked else Qt.CheckState.Unchecked)
-        table.setItem(r, 0, chk); 
+        table.setItem(r, 0, chk)
         
         st_item = QTableWidgetItem("🟢" if t.raw_path else "⚪")
         st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         table.setItem(r, 1, st_item)
         
         table.setItem(r, 2, QTableWidgetItem(info))
-        table.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id) # 隐式存储 ID
+        table.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
         
         btn_view = QPushButton("查"); btn_view.clicked.connect(lambda chk, tid=t.id: self.show_preview_by_id(tid)); table.setCellWidget(r, 3, btn_view)
         btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); table.setCellWidget(r, 4, btn_edit)
@@ -320,7 +336,7 @@ class WebTiquConsole(QMainWindow):
     def _add_row_passed(self, t):
         r = self.table_passed.rowCount(); self.table_passed.insertRow(r)
         chk = QTableWidgetItem(); chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-        chk.setCheckState(Qt.CheckState.Checked) # 默认全选
+        chk.setCheckState(Qt.CheckState.Checked) 
         self.table_passed.setItem(r, 0, chk)
         
         self.table_passed.setItem(r, 1, QTableWidgetItem(t.name))
@@ -345,7 +361,7 @@ class WebTiquConsole(QMainWindow):
         for t in self.payload.tasks:
             if t.status == from_status and t.checked: t.status = to_status
         self.db.save_payload(self.payload); self.refresh_lists()
-        self.tabs.setCurrentIndex(1) # 跳到验收页
+        self.tabs.setCurrentIndex(1)
 
     # ---------------- AI 最终生成 ----------------
     def call_final_ai(self):
@@ -355,7 +371,7 @@ class WebTiquConsole(QMainWindow):
                 checked_ids.append(self.table_passed.item(i, 1).data(Qt.ItemDataRole.UserRole))
         
         tasks = [t for t in self.payload.tasks if t.id in checked_ids]
-        if not tasks: return QMessageBox.warning(self, "未勾选", "请先勾选需要处理的通过控件")
+        if not tasks: return QMessageBox.warning(self, "未勾选", "请先在结果列表中勾选需要处理的控件")
         
         prompt = self.edit_prompt.toPlainText().strip()
         if not prompt: return QMessageBox.warning(self, "提示词为空", "请填写你要求 AI 加工的具体指令")
@@ -379,7 +395,7 @@ class WebTiquConsole(QMainWindow):
             self.update_status("❌ AI 请求失败", "red")
             QMessageBox.critical(self, "AI 失败", msg)
 
-    # ---------------- 完整辅助功能 ----------------
+    # ---------------- 所有辅助功能大全 (一刀不剪) ----------------
     def launch_chrome(self): 
         subprocess.Popen([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--remote-debugging-port=9222", "--user-data-dir=C:\\selenum\\AutomationProfile"])
 
@@ -391,7 +407,6 @@ class WebTiquConsole(QMainWindow):
         if t and t.final_selector:
             self.worker.cmd_queue.put(("TEST_SELECTOR", t.final_selector))
         elif t and t.raw_path:
-            # 如果没有 final_selector，尝试用 raw_path 测试一下
             self.worker.cmd_queue.put(("TEST_SELECTOR", t.raw_path))
         else:
             QMessageBox.warning(self, "警告", "该节点没有选择器或路径可供测试！")
@@ -413,11 +428,12 @@ class WebTiquConsole(QMainWindow):
             for t in self.payload.tasks:
                 if t.id == target_id:
                     t.raw_path, t.raw_html, t.checked = path, html, True
+                    t.collect_method = "拾取"
                     self.update_status(f"✅ 节点 '{t.name}' 已覆盖更新", "green")
                     break
         else:
             idx = len(self.payload.tasks) + 1
-            self.payload.tasks.append(Task(id=f"dyn_node_{time.time()}", name=f"新控件_{idx}", hint="", raw_path=path, raw_html=html, checked=True, status=stat))
+            self.payload.tasks.append(Task(id=f"dyn_node_{time.time()}", name=f"新控件_{idx}", hint="", raw_path=path, raw_html=html, checked=True, status=stat, type="其他", role="其他", verify_mode="仅定位", collect_method="拾取"))
             self.update_status(f"➕ 追加新控件到当前车间", "green")
 
         self.db.save_payload(self.payload); self.refresh_lists()
@@ -432,8 +448,12 @@ class WebTiquConsole(QMainWindow):
             elif isinstance(data, dict) and ('id' in data or 'name' in data): imported_tasks = [data]
             else: raise ValueError("JSON 结构无法识别")
 
+            v_map = {"locate_only":"仅定位", "read_text":"读文本", "input_text":"可输入", "click_only":"可点击", "click_and_state":"点击后状态变化", "state_watch":"状态监看"}
             count = 0
             for t_dict in imported_tasks:
+                v_mode = t_dict.get('verify_mode', '仅定位')
+                v_mode = v_map.get(v_mode, v_mode)
+                
                 new_task = Task(
                     id=t_dict.get('id', f'imp_node_{int(time.time()*1000)}_{count}'),
                     name=t_dict.get('name', '未命名'),
@@ -444,9 +464,10 @@ class WebTiquConsole(QMainWindow):
                     status="pending_batch", 
                     note=t_dict.get('note', ''),
                     checked=t_dict.get('checked', True),
-                    type=t_dict.get('type', 'unknown'),
-                    role=t_dict.get('role', 'unknown'),
-                    verify_mode=t_dict.get('verify_mode', 'locate_only')
+                    type="其他" if t_dict.get('type') in ["unknown", None] else t_dict.get('type'),
+                    role="其他" if t_dict.get('role') in ["unknown", None] else t_dict.get('role'),
+                    verify_mode=v_mode,
+                    collect_method="导入" 
                 )
                 self.payload.tasks.append(new_task)
                 count += 1
@@ -459,7 +480,7 @@ class WebTiquConsole(QMainWindow):
     def add_manual_task(self):
         _, stat = self._get_active_table()
         if not stat: stat = "pending"
-        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="unknown", role="unknown", verify_mode="locate_only", status=stat)
+        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="其他", role="其他", verify_mode="仅定位", collect_method="手填", status=stat)
         self._show_task_form(new_task, is_new=True)
 
     def edit_task_by_id(self, task_id):
@@ -470,24 +491,45 @@ class WebTiquConsole(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("✏️ 节点高级编辑" if not is_new else "➕ 添加新节点")
         lay = QFormLayout(dlg)
-        e_name = QLineEdit(task.name); e_hint = QLineEdit(task.hint)
-        e_type = QLineEdit(task.type); e_role = QLineEdit(task.role)
+        
+        e_name = QLineEdit(task.name)
+        e_hint = QLineEdit(task.hint); e_hint.setPlaceholderText("选填，可以为空")
+        
+        e_type = QComboBox(); e_type.setEditable(True)
+        type_opts = ["容器", "按钮", "文本框", "文本", "消息块", "列表", "状态标记", "链接", "图标", "其他"]
+        e_type.addItems(type_opts); e_type.setCurrentText(task.type if task.type != "unknown" else "其他")
+        
+        e_role = QComboBox(); e_role.setEditable(True)
+        role_opts = ["页面根", "输入框", "主按钮", "发送按钮", "停止按钮", "跳到底部按钮", "用户消息", "助手消息", "消息列表", "助手正文", "用户正文", "状态标记", "其他"]
+        e_role.addItems(role_opts); e_role.setCurrentText(task.role if task.role != "unknown" else "其他")
+        
+        e_collect = QComboBox(); e_collect.addItems(["拾取", "框选", "手填", "导入"])
+        e_collect.setCurrentText(getattr(task, 'collect_method', '拾取'))
+        
+        e_verify = QComboBox()
+        v_modes = ["仅定位", "可聚焦", "可输入", "读文本", "读属性", "可点击", "点击后状态变化", "状态监看"]
+        e_verify.addItems(v_modes)
+        
+        v_map = {"locate_only":"仅定位", "read_text":"读文本", "input_text":"可输入", "click_only":"可点击", "click_and_state":"点击后状态变化", "state_watch":"状态监看"}
+        curr_v = v_map.get(task.verify_mode, task.verify_mode)
+        if curr_v not in v_modes: curr_v = "仅定位"
+        e_verify.setCurrentText(curr_v)
+        
         e_sel = QLineEdit(task.final_selector) 
+        e_sel.setPlaceholderText("可为空，将在验收验证后产生")
         
-        e_verify = QComboBox(); v_modes = ["locate_only", "read_text", "input_text", "click_only", "click_and_state", "state_watch"]
-        e_verify.addItems(v_modes); e_verify.setCurrentText(task.verify_mode)
-        
-        lay.addRow("名字 (必填):", e_name); lay.addRow("解释/备注:", e_hint)
-        lay.addRow("Type (类型):", e_type); lay.addRow("Role (角色):", e_role)
-        lay.addRow("Selector (选择器):", e_sel); lay.addRow("Verify (验法):", e_verify)
+        lay.addRow("名字 (必填):", e_name); lay.addRow("备注说明:", e_hint)
+        lay.addRow("类型 (What):", e_type); lay.addRow("角色 (Why):", e_role)
+        lay.addRow("采集方式:", e_collect); lay.addRow("验法 (How):", e_verify)
+        lay.addRow("最终选择器:", e_sel)
         
         btn_save = QPushButton("保存")
-        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.text(), e_role.text(), e_verify.currentText(), e_sel.text(), is_new), dlg.accept()])
+        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.currentText(), e_role.currentText(), e_collect.currentText(), e_verify.currentText(), e_sel.text(), is_new), dlg.accept()])
         lay.addRow("", btn_save); dlg.exec()
 
-    def _save_form(self, task, name, hint, typ, role, verify, sel, is_new):
+    def _save_form(self, task, name, hint, typ, role, collect, verify, sel, is_new):
         if not name.strip(): return QMessageBox.warning(self, "错误", "名字不能为空！")
-        task.name, task.hint, task.type, task.role, task.verify_mode, task.final_selector = name.strip(), hint.strip(), typ.strip(), role.strip(), verify.strip(), sel.strip()
+        task.name, task.hint, task.type, task.role, task.collect_method, task.verify_mode, task.final_selector = name.strip(), hint.strip(), typ.strip(), role.strip(), collect.strip(), verify.strip(), sel.strip()
         if is_new: self.payload.tasks.append(task)
         self.db.save_payload(self.payload); self.refresh_lists()
 
@@ -507,9 +549,9 @@ class WebTiquConsole(QMainWindow):
 
     def show_preview_by_id(self, task_id):
         task = next((t for t in self.payload.tasks if t.id == task_id), None)
-        if not task or not task.raw_path: return QMessageBox.warning(self, "为空", "无代码！")
+        if not task or not task.raw_path: return QMessageBox.warning(self, "为空", "无原始命中！")
         self.preview_dialog = QDialog(self)
-        self.preview_dialog.setWindowTitle(f"预览 - {task.name}")
+        self.preview_dialog.setWindowTitle(f"原始命中预览 - {task.name}")
         lay = QVBoxLayout(self.preview_dialog)
         edit = QTextEdit(task.raw_html); edit.setReadOnly(True); lay.addWidget(edit)
         btn_up = QPushButton("↑ 向上爬一层"); btn_up.clicked.connect(lambda: self.crawl_up(task)); lay.addWidget(btn_up)
@@ -549,6 +591,13 @@ class WebTiquConsole(QMainWindow):
         except Exception as e: QMessageBox.critical(self, "异常", str(e))
         
     def open_history(self): HistoryDialog(self.db, self).exec()
+
+    # 【修复：补充遗漏的 clear_tasks】
+    def clear_tasks(self):
+        if QMessageBox.question(self, "确认清空", "这会删除当前项目的所有节点，确定吗？") == QMessageBox.StandardButton.Yes:
+            self.payload.tasks.clear()
+            self.db.save_payload(self.payload)
+            self.refresh_lists()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv); win = WebTiquConsole(); win.show(); sys.exit(app.exec())

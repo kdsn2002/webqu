@@ -14,9 +14,10 @@ class Task:
     status: str = "pending" 
     note: str = ""
     checked: bool = True
-    type: str = "unknown"
-    role: str = "unknown"
-    verify_mode: str = "locate_only"
+    type: str = "其他"           # 已中文化
+    role: str = "其他"           # 已中文化
+    verify_mode: str = "仅定位"  # 已中文化
+    collect_method: str = "拾取" # 【新增字段】采集方式
 
 @dataclass
 class PageMaterial:
@@ -78,11 +79,9 @@ class TaskDBManager:
         conn = sqlite3.connect(self.db_name)
         cursor = conn.cursor()
         try:
-            # 尝试拿最新的
             cursor.execute('SELECT site_key FROM sessions ORDER BY last_updated DESC LIMIT 1')
             row = cursor.fetchone()
         except sqlite3.OperationalError:
-            # 如果旧表没有 last_updated 报错了，就随便拿一条有效数据，防止显示空项目
             try:
                 cursor.execute('SELECT site_key FROM sessions LIMIT 1')
                 row = cursor.fetchone()
@@ -100,8 +99,14 @@ class TaskDBManager:
         if row:
             d = json.loads(row[0])
             tasks = []
+            # 兼容旧数据的英文转换为中文
+            v_map = {"locate_only":"仅定位", "read_text":"读文本", "input_text":"可输入", "click_only":"可点击", "click_and_state":"点击后状态变化", "state_watch":"状态监看"}
+            
             for t in d.get('tasks', []):
-                # 极端兼容：暴力解包，不管少了什么字段都用默认值填补
+                old_type = t.get('type', '其他')
+                old_role = t.get('role', '其他')
+                old_verify = t.get('verify_mode', '仅定位')
+                
                 tasks.append(Task(
                     id=t.get('id', 'unknown'),
                     name=t.get('name', '未命名'),
@@ -112,9 +117,10 @@ class TaskDBManager:
                     status=t.get('status', 'pending'),
                     note=t.get('note', ''),
                     checked=t.get('checked', True),
-                    type=t.get('type', 'unknown'),
-                    role=t.get('role', 'unknown'),
-                    verify_mode=t.get('verify_mode', 'locate_only')
+                    type="其他" if old_type == "unknown" else old_type,
+                    role="其他" if old_role == "unknown" else old_role,
+                    verify_mode=v_map.get(old_verify, old_verify),
+                    collect_method=t.get('collect_method', '拾取')
                 ))
                 
             pm_data = d.get('page_material', {})
