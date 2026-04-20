@@ -177,7 +177,8 @@ class PlaywrightWorker(QThread):
                                 sel = cmd[1].replace("'", "\\'")
                                 self.page.evaluate(f"document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); console.log('TEST_SUCCESS|'+els.length)}}")
                             elif act == "TOGGLE_PICK":
-                                self.page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=True; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
+                                # 【修复点】：修复了 JS 代码中 bool 变量大写导致的 ReferenceError 崩溃问题，改为 window.__injected=true
+                                self.page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=true; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
                             elif act == "FREEZE_PAGE":
                                 self.page.evaluate("if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()")
                             elif act == "CRAWL_UP":
@@ -188,7 +189,6 @@ class PlaywrightWorker(QThread):
                                     self.status_updated.emit("抓取父节点失败 (点击查看)", "red")
                                     self.error_logged.emit(traceback.format_exc())
                         except queue.Empty:
-                            # 【核心修复】：增加 self.page 和 closed 判断，杜绝 NameError 报错导致通讯异常
                             if self.page and not self.page.is_closed():
                                 self.page.wait_for_timeout(50)
                             else:
