@@ -468,12 +468,13 @@ class WebTiquConsole(QMainWindow):
         ai_lay.addWidget(btn_ai)
         lay.addLayout(ai_lay)
         
-        self.table_verify = QTableWidget(0, 6) # 增加一列用于放置勾选框
-        self.table_verify.setHorizontalHeaderLabels(["☑", "态", "节点信息", "🧪 2. 透明测试", "✅ 通过", "❌ 问题"])
+        self.table_verify = QTableWidget(0, 7) # 增加了一列，共 7 列，存放修改按钮
+        self.table_verify.setHorizontalHeaderLabels(["☑", "态", "节点信息", "改", "🧪 2. 透明测试", "✅ 通过", "❌ 问题"])
         self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_verify.setColumnWidth(0, 30)
         self.table_verify.setColumnWidth(1, 30)
-        self.table_verify.setColumnWidth(2, 420)
+        self.table_verify.setColumnWidth(2, 380)
+        self.table_verify.setColumnWidth(3, 40)
         self.table_verify.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_verify.verticalHeader().setVisible(False)
         self.table_verify.itemChanged.connect(lambda item: self.on_table_item_changed(item, self.table_verify))
@@ -584,9 +585,12 @@ class WebTiquConsole(QMainWindow):
         self.table_verify.setItem(r, 2, QTableWidgetItem(info))
         self.table_verify.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
         
-        btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda chk, tid=t.id: self.test_captured_node(tid)); self.table_verify.setCellWidget(r, 3, btn_t)
-        btn_p = QPushButton("✅"); btn_p.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "passed")); self.table_verify.setCellWidget(r, 4, btn_p)
-        btn_f = QPushButton("❌"); btn_f.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "problem")); self.table_verify.setCellWidget(r, 5, btn_f)
+        # 补全在验收界面的编辑按钮，随时修正给 AI 的载荷属性
+        btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); self.table_verify.setCellWidget(r, 3, btn_edit)
+        
+        btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda chk, tid=t.id: self.test_captured_node(tid)); self.table_verify.setCellWidget(r, 4, btn_t)
+        btn_p = QPushButton("✅"); btn_p.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "passed")); self.table_verify.setCellWidget(r, 5, btn_p)
+        btn_f = QPushButton("❌"); btn_f.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "problem")); self.table_verify.setCellWidget(r, 6, btn_f)
 
     def _add_row_passed(self, t):
         r = self.table_passed.rowCount(); self.table_passed.insertRow(r)
@@ -651,27 +655,24 @@ class WebTiquConsole(QMainWindow):
                 
         if not checked_ids: return QMessageBox.warning(self, "未勾选", "请先在下方列表中勾选 ☑ 要提炼的控件！")
         
-        # 【核心重构】：支持批量提炼！将所有勾选的任务组装成数组
         tasks_to_process = [t for t in self.payload.tasks if t.id in checked_ids]
         
         payload_list = []
         for task in tasks_to_process:
-            op_map = {"可输入": "input", "可点击": "click", "点击后状态变化": "click", "读文本": "read"}
-            expected_op = op_map.get(task.verify_mode, "read")
-            
-            # 【核心重构】：采用容忍粗抓的超简版载荷格式
+            # 严格依据你的协议组装请求包，去掉多余字段，只留三个核心对象
             payload_list.append({
                 "task_id": task.id,
-                "role_name": task.role,
-                "expected_op": expected_op,
+                "role_name": task.role, # 经过 UI 编辑器洗练，此时已经是干净的英文 (如 send_button)
+                "expected_op": task.verify_mode, # 经过 UI 编辑器洗练，已经是 click/input/read
                 "raw_evidence": {
+                    "dom_snippets": [task.raw_html[:2500]],
                     "visible_text": [task.name] if task.name != "新控件" else [],
-                    "dom_snippets": [task.raw_html[:2500]], # 容忍大块脏 DOM，截断放宽到 2500 字符
+                    "aria_hints": [],
+                    "placeholder_hints": [],
                     "candidate_selectors": [task.raw_path] if task.raw_path else []
                 }
             })
         
-        # 终极批量处理系统提示词
         system_prompt = """你现在是控件钥匙生成器，专门从粗糙、脏乱的 DOM 生肉中提炼出精准的控件定位器。
 你将收到一个包含多个控件对象的 JSON 数组。
 你的任务：
@@ -685,14 +686,14 @@ class WebTiquConsole(QMainWindow):
 5. normalized_selector 给出最终确定的主选择器。
 6. fallback_selectors 给出 1-2 个备选选择器数组，没有就返回空数组。
 7. confidence 用 0 到 1 的小数表示你对该选择器稳定性的信心。
-8. evidence 用一句话简短说明你为何选择这个定位器（例如：“利用了 data-testid 属性”或“根据特定的 class 组合”）。
+8. evidence 用一句话简短说明你为何选择这个定位器。
 
 返回结构示例：
 [
   {
     "task_id": "原样回传的ID",
-    "role_name": "原样回传的角色名",
-    "expected_op": "click",
+    "role_name": "原样回传的role_name",
+    "expected_op": "原样回传的expected_op",
     "selector_type": "css",
     "normalized_selector": "button[data-testid='send']",
     "fallback_selectors": ["button[aria-label='Send']"],
@@ -707,7 +708,7 @@ class WebTiquConsole(QMainWindow):
         dlg.setWindowTitle(f"📡 批量提炼预览 (即将发送 {len(tasks_to_process)} 个控件证据)")
         dlg.resize(750, 550)
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("<b>👇 即将发给 DeepSeek 啃的“生肉”矩阵，大块 DOM 已打包，请确认：</b>"))
+        lay.addWidget(QLabel("<b>👇 绝对精简版发往 DeepSeek 的 JSON 载荷协议，请确认：</b>"))
         
         edit = QTextEdit()
         edit.setPlainText(payload_str)
@@ -734,7 +735,6 @@ class WebTiquConsole(QMainWindow):
 
         self.update_status(f"🤖 正在呼叫 DeepSeek 批量提炼 {len(tasks_to_process)} 个控件...", "purple")
         
-        # 为了兼容批量回调，这里传入一个特殊的标识
         self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_prompt, payload_str)
         self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, "BATCH_PROCESS"))
         self.api_thread_verify.start()
@@ -990,7 +990,8 @@ if(els.length > 0) {{
     def add_manual_task(self):
         _, stat = self._get_active_table()
         if not stat: stat = "pending"
-        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="其他", role="其他", verify_mode="仅定位", collect_method="手填", status=stat)
+        # 默认使用标准的内部英文，避免发给 AI 时出现乱码
+        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="button", role="other", verify_mode="click", collect_method="拾取", status=stat)
         self._show_task_form(new_task, is_new=True)
 
     def edit_task_by_id(self, task_id):
@@ -999,42 +1000,56 @@ if(els.length > 0) {{
 
     def _show_task_form(self, task, is_new=False):
         dlg = QDialog(self)
-        dlg.setWindowTitle("✏️ 节点高级编辑" if not is_new else "➕ 添加新节点")
+        dlg.setWindowTitle("✏️ 节点属性映射 (设定发给 DeepSeek 的目标)" if not is_new else "➕ 添加新节点")
         lay = QFormLayout(dlg)
         
         e_name = QLineEdit(task.name)
-        e_hint = QLineEdit(task.hint); e_hint.setPlaceholderText("选填，可以为空")
+        e_hint = QLineEdit(task.hint); e_hint.setPlaceholderText("选填，本地备注")
         
+        # 严格封装：UI 显示中文，底层存英文 control_kind (不发给 AI)
         e_type = QComboBox(); e_type.setEditable(True)
-        type_opts = ["容器", "按钮", "文本框", "文本", "消息块", "列表", "状态标记", "链接", "图标", "其他"]
-        e_type.addItems(type_opts); e_type.setCurrentText(task.type if task.type != "unknown" else "其他")
+        type_opts = [("输入框", "input_field"), ("按钮", "button"), ("文本区", "text_block"), ("链接", "link"), ("选择器", "selector"), ("菜单项", "menu_item"), ("上传口", "upload_entry"), ("容器", "container"), ("其他", "other")]
+        for cn, en in type_opts: e_type.addItem(f"{cn} ({en})", en)
+        idx = e_type.findData(task.type)
+        if idx >= 0: e_type.setCurrentIndex(idx)
+        else: e_type.setCurrentText(task.type)
         
+        # 严格封装：UI 显示中文，底层存英文 role_name (必须发给 AI)
         e_role = QComboBox(); e_role.setEditable(True)
-        role_opts = ["页面根", "输入框", "主按钮", "发送按钮", "停止按钮", "跳到底部按钮", "用户消息", "助手消息", "消息列表", "助手正文", "用户正文", "状态标记", "其他"]
-        e_role.addItems(role_opts); e_role.setCurrentText(task.role if task.role != "unknown" else "其他")
+        role_opts = [("输入框", "composer_input"), ("发送按钮", "send_button"), ("停止按钮", "stop_button"), ("最后一条用户消息", "user_last_message"), ("最后一条助手消息", "assistant_last_message"), ("模型切换器", "model_selector"), ("上传按钮", "upload_button"), ("会话项", "conversation_item"), ("旧输入框", "legacy_text_input"), ("其他", "other")]
+        for cn, en in role_opts: e_role.addItem(f"{cn} ({en})", en)
+        idx = e_role.findData(task.role)
+        if idx >= 0: e_role.setCurrentIndex(idx)
+        else: e_role.setCurrentText(task.role)
         
         e_collect = QComboBox(); e_collect.addItems(["拾取", "框选", "手填", "导入"])
         e_collect.setCurrentText(getattr(task, 'collect_method', '拾取'))
         
+        # 严格封装：验法直接映射发给 AI 的 expected_op
         e_verify = QComboBox()
-        v_modes = ["仅定位", "可聚焦", "可输入", "读文本", "读属性", "可点击", "点击后状态变化", "状态监看"]
-        e_verify.addItems(v_modes)
+        op_opts = [("点击", "click"), ("输入", "input"), ("读取", "read")]
+        for cn, en in op_opts: e_verify.addItem(f"{cn} ({en})", en)
         
-        v_map = {"locate_only":"仅定位", "read_text":"读文本", "input_text":"可输入", "click_only":"可点击", "click_and_state":"点击后状态变化", "state_watch":"状态监看"}
-        curr_v = v_map.get(task.verify_mode, task.verify_mode)
-        if curr_v not in v_modes: curr_v = "仅定位"
-        e_verify.setCurrentText(curr_v)
+        # 自动兼容并转化旧数据库里的旧验法名
+        old_val = task.verify_mode
+        if old_val in ["仅定位", "可点击", "点击后状态变化"]: old_val = "click"
+        elif old_val == "可输入": old_val = "input"
+        elif old_val in ["读文本", "读属性", "状态监看"]: old_val = "read"
+        
+        idx = e_verify.findData(old_val)
+        if idx >= 0: e_verify.setCurrentIndex(idx)
+        else: e_verify.setCurrentText(old_val)
         
         e_sel = QLineEdit(task.final_selector) 
-        e_sel.setPlaceholderText("可为空，将在验收验证后产生")
+        e_sel.setPlaceholderText("留空即可，将在 AI 验收通过后回填")
         
         lay.addRow("名字 (必填):", e_name); lay.addRow("备注说明:", e_hint)
-        lay.addRow("类型 (What):", e_type); lay.addRow("角色 (Why):", e_role)
-        lay.addRow("采集方式:", e_collect); lay.addRow("验法 (How):", e_verify)
+        lay.addRow("类型 (What, 本地):", e_type); lay.addRow("角色 (Why, 送AI):", e_role)
+        lay.addRow("采集方式:", e_collect); lay.addRow("验法 (How, 送AI):", e_verify)
         lay.addRow("最终选择器:", e_sel)
         
         btn_save = QPushButton("保存")
-        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.currentText(), e_role.currentText(), e_collect.currentText(), e_verify.currentText(), e_sel.text(), is_new), dlg.accept()])
+        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.currentData() or e_type.currentText(), e_role.currentData() or e_role.currentText(), e_collect.currentText(), e_verify.currentData() or e_verify.currentText(), e_sel.text(), is_new), dlg.accept()])
         lay.addRow("", btn_save); dlg.exec()
 
     def _save_form(self, task, name, hint, typ, role, collect, verify, sel, is_new):
