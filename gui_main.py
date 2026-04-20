@@ -88,12 +88,13 @@ class ApiWorker(QThread):
             self.finished.emit(False, "网络失败", str(e))
 
 # =================================================================
-# 后台工作者 2：Playwright
+# 后台工作者 2：Playwright (支持多窗口页面选择)
 # =================================================================
 class PlaywrightWorker(QThread):
     status_updated = pyqtSignal(str, str); element_captured = pyqtSignal(str, str)
     parent_crawled = pyqtSignal(str); test_result = pyqtSignal(bool, str)
-    page_connected = pyqtSignal(str)
+    page_connected = pyqtSignal(str) 
+    pages_listed = pyqtSignal(list) # 传回所有打开的标签页列表
 
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
@@ -104,10 +105,10 @@ class PlaywrightWorker(QThread):
             with sync_playwright() as p:
                 try:
                     browser = p.chromium.connect_over_cdp("http://localhost:9222")
-                    page = browser.contexts[0].pages[0]
-                    self.status_updated.emit(f"✅ 已接管: {page.title()[:15]}...", "green")
-                    
-                    self.page_connected.emit(f"【{page.title()[:20]}】{page.url[:40]}...")
+                    # 默认绑定第一个网页窗口
+                    self.page = browser.contexts[0].pages[0]
+                    self.status_updated.emit(f"✅ 已接管: {self.page.title()[:15]}...", "green")
+                    self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
 
                     def handle_console(msg):
                         t = msg.text
@@ -116,20 +117,39 @@ class PlaywrightWorker(QThread):
                         elif t.startswith("TEST_SUCCESS|"): self.test_result.emit(True, f"找到 {t.split('|')[1]} 个元素")
                         elif t.startswith("TEST_FAIL|"): self.test_result.emit(False, t.split('|')[1])
 
-                    page.on("console", handle_console)
+                    self.page.on("console", handle_console)
+                    
                     while self.running:
                         try:
                             cmd = self.cmd_queue.get_nowait(); act = cmd[0]
-                            if act == "TEST_SELECTOR":
+                            
+                            if act == "LIST_PAGES":
+                                pages = browser.contexts[0].pages
+                                titles = [f"[{i}] {p.title()[:20]}... - {p.url[:40]}" for i, p in enumerate(pages)]
+                                self.pages_listed.emit(titles)
+                                
+                            elif act == "BIND_PAGE":
+                                idx = int(cmd[1])
+                                try:
+                                    # 解绑旧页面的监听，绑定到新页面
+                                    self.page.remove_listener("console", handle_console)
+                                    self.page = browser.contexts[0].pages[idx]
+                                    self.page.on("console", handle_console)
+                                    self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
+                                    self.status_updated.emit(f"✅ 成功接管新页面", "green")
+                                except Exception as e:
+                                    self.status_updated.emit("绑定页面失败", "red")
+                                    
+                            elif act == "TEST_SELECTOR":
                                 sel = cmd[1].replace("'", "\\'")
-                                page.evaluate(f"document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); console.log('TEST_SUCCESS|'+els.length)}}")
+                                self.page.evaluate(f"document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); console.log('TEST_SUCCESS|'+els.length)}}")
                             elif act == "TOGGLE_PICK":
-                                page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=True; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
+                                self.page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=True; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
                             elif act == "FREEZE_PAGE":
-                                page.evaluate("if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()")
+                                self.page.evaluate("if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()")
                             elif act == "CRAWL_UP":
                                 try:
-                                    html = page.evaluate(cmd[1])
+                                    html = self.page.evaluate(cmd[1])
                                     self.parent_crawled.emit(html or "未找到节点")
                                 except Exception:
                                     self.status_updated.emit("抓取父节点失败", "red")
@@ -148,7 +168,7 @@ class WebTiquConsole(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("webTiqu 控制塔 (五车间流水线版)")
-        self.resize(900, 850); self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self.resize(950, 850); self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
         self.db = TaskDBManager()
         self.payload = self.db.load_payload(self.db.get_last_active_site())
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
@@ -157,7 +177,6 @@ class WebTiquConsole(QMainWindow):
 
     def start_worker(self):
         self.update_status("正在连接 9222 端口...", "orange")
-        # 确保干净地断开旧连接
         if hasattr(self, 'worker') and self.worker.isRunning():
             self.worker.stop()
             
@@ -167,6 +186,7 @@ class WebTiquConsole(QMainWindow):
         self.worker.parent_crawled.connect(self.on_parent_crawled)
         self.worker.test_result.connect(self.on_test_result)
         self.worker.page_connected.connect(self.update_page_info)
+        self.worker.pages_listed.connect(self.on_pages_listed) # 连接页面列表返回信号
         self.worker.start()
 
     def update_status(self, text, color):
@@ -178,8 +198,7 @@ class WebTiquConsole(QMainWindow):
         self.page_info_label.setStyleSheet("color: #1565c0; font-weight: bold;")
 
     def on_test_result(self, success, msg):
-        if success:
-            self.update_status(msg, "green")
+        if success: self.update_status(msg, "green")
         else:
             self.update_status(msg, "red")
             QMessageBox.warning(self, "高亮失败", msg)
@@ -188,7 +207,7 @@ class WebTiquConsole(QMainWindow):
         container = QWidget(); self.setCentralWidget(container)
         main_layout = QVBoxLayout(container)
 
-        # 顶部工具栏 (恢复了重连按钮)
+        # 顶部工具栏
         top_lay = QHBoxLayout()
         self.btn_chrome = QPushButton("🚀 启动 Chrome"); self.btn_chrome.clicked.connect(self.launch_chrome)
         self.btn_conn = QPushButton("🔄 重连浏览器"); self.btn_conn.clicked.connect(self.start_worker)
@@ -224,16 +243,22 @@ class WebTiquConsole(QMainWindow):
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
         pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
-        # 底部状态栏分为左右两端
+        # 底部状态栏 (增强显示与绑定按钮)
         status_bar_lay = QHBoxLayout()
         self.status_label = QLabel("流水线准备就绪...")
+        self.btn_bind_page = QPushButton("📑 切换绑定页面")
+        self.btn_bind_page.setStyleSheet("background-color: #e3f2fd; font-weight: bold;")
+        self.btn_bind_page.clicked.connect(self.request_page_list)
         self.page_info_label = QLabel("🔗 页面: 未连接")
         self.page_info_label.setStyleSheet("color: gray; font-weight: bold;")
+        
         status_bar_lay.addWidget(self.status_label)
         status_bar_lay.addStretch()
+        status_bar_lay.addWidget(self.btn_bind_page)
         status_bar_lay.addWidget(self.page_info_label)
         main_layout.addLayout(status_bar_lay)
 
+    # ---------------- 动态构建标签页 ----------------
     def init_collect_tab(self, parent, status_filter):
         lay = QVBoxLayout(parent)
         tool_lay = QHBoxLayout()
@@ -247,17 +272,18 @@ class WebTiquConsole(QMainWindow):
         btn_add = QPushButton("➕ 手动新增"); btn_add.clicked.connect(self.add_manual_task)
         btn_del = QPushButton("🗑️ 删选中"); btn_del.clicked.connect(self.batch_delete_tasks)
         
-        table = QTableWidget(0, 6)
+        # 增加一列：🎯 拾取
+        table = QTableWidget(0, 7)
         btn_deselect = QPushButton("⨂ 取消高亮行 (进入新增模式)")
         btn_deselect.clicked.connect(lambda: table.clearSelection())
         
         tool_lay.addWidget(btn_add); tool_lay.addWidget(btn_del); tool_lay.addWidget(btn_deselect)
         lay.addLayout(tool_lay)
 
-        table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "查", "改", "删"])
+        table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "🎯", "查", "改", "删"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        table.setColumnWidth(0, 30); table.setColumnWidth(1, 30); table.setColumnWidth(2, 400)
-        table.setColumnWidth(3, 40); table.setColumnWidth(4, 40); table.setColumnWidth(5, 40)
+        table.setColumnWidth(0, 30); table.setColumnWidth(1, 30); table.setColumnWidth(2, 360)
+        table.setColumnWidth(3, 40); table.setColumnWidth(4, 40); table.setColumnWidth(5, 40); table.setColumnWidth(6, 40)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.verticalHeader().setVisible(False)
@@ -295,6 +321,7 @@ class WebTiquConsole(QMainWindow):
         btn_ai.clicked.connect(self.call_final_ai)
         lay.addWidget(btn_ai)
 
+    # ---------------- 业务流转逻辑 ----------------
     def switch_project(self):
         name, ok = QInputDialog.getText(self, "切换/新建项目", "输入你想切换或新建的项目名称:", text=self.payload.site_key)
         if ok and name.strip():
@@ -338,9 +365,10 @@ class WebTiquConsole(QMainWindow):
         table.setItem(r, 2, QTableWidgetItem(info))
         table.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
         
-        btn_view = QPushButton("查"); btn_view.clicked.connect(lambda chk, tid=t.id: self.show_preview_by_id(tid)); table.setCellWidget(r, 3, btn_view)
-        btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); table.setCellWidget(r, 4, btn_edit)
-        btn_del = QPushButton("删"); btn_del.setStyleSheet("color: red;"); btn_del.clicked.connect(lambda chk, tid=t.id: self.delete_task_by_id(tid)); table.setCellWidget(r, 5, btn_del)
+        btn_pick_row = QPushButton("🎯"); btn_pick_row.clicked.connect(lambda chk, tid=t.id: self.activate_pick_for_task(tid)); table.setCellWidget(r, 3, btn_pick_row)
+        btn_view = QPushButton("查"); btn_view.clicked.connect(lambda chk, tid=t.id: self.show_preview_by_id(tid)); table.setCellWidget(r, 4, btn_view)
+        btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); table.setCellWidget(r, 5, btn_edit)
+        btn_del = QPushButton("删"); btn_del.setStyleSheet("color: red;"); btn_del.clicked.connect(lambda chk, tid=t.id: self.delete_task_by_id(tid)); table.setCellWidget(r, 6, btn_del)
 
     def _add_row_verify(self, t, info):
         r = self.table_verify.rowCount(); self.table_verify.insertRow(r)
@@ -384,6 +412,7 @@ class WebTiquConsole(QMainWindow):
         self.db.save_payload(self.payload); self.refresh_lists()
         self.tabs.setCurrentIndex(1)
 
+    # ---------------- AI 最终生成 ----------------
     def call_final_ai(self):
         checked_ids = []
         for i in range(self.table_passed.rowCount()):
@@ -415,7 +444,7 @@ class WebTiquConsole(QMainWindow):
             self.update_status("❌ AI 请求失败", "red")
             QMessageBox.critical(self, "AI 失败", msg)
 
-    # ---------------- 完整恢复的辅助功能修复区 ----------------
+    # ---------------- 所有交互辅助功能 ----------------
     def launch_chrome(self): 
         paths = [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -436,6 +465,32 @@ class WebTiquConsole(QMainWindow):
     def toggle_picker(self, v): self.worker.cmd_queue.put(("TOGGLE_PICK", v))
     def toggle_freeze(self, v): self.worker.cmd_queue.put(("FREEZE_PAGE", v))
     
+    # 【新增功能】：专属拾取
+    def activate_pick_for_task(self, task_id):
+        table, _ = self._get_active_table()
+        if table:
+            for i in range(table.rowCount()):
+                if table.item(i, 2).data(Qt.ItemDataRole.UserRole) == task_id:
+                    table.selectRow(i)
+                    break
+        self.btn_pick.setChecked(True)
+        self.update_status(f"🎯 已锁定目标，请在浏览器中点击对应元素...", "orange")
+
+    # 【新增功能】：获取所有网页窗口列表
+    def request_page_list(self):
+        if hasattr(self, 'worker') and self.worker.isRunning():
+            self.worker.cmd_queue.put(("LIST_PAGES", None))
+        else:
+            QMessageBox.warning(self, "未连接", "请先启动并重连浏览器！")
+
+    # 【新增功能】：弹出下拉框让用户选择绑定哪个页面
+    def on_pages_listed(self, page_list):
+        if not page_list: return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
+        choice, ok = QInputDialog.getItem(self, "绑定浏览器标签页", "请选择你要接管的网页窗口:", page_list, 0, False)
+        if ok and choice:
+            idx = int(choice.split("]")[0][1:])
+            self.worker.cmd_queue.put(("BIND_PAGE", idx))
+
     def test_captured_node(self, tid):
         t = next((x for x in self.payload.tasks if x.id == tid), None)
         if t and t.final_selector:
@@ -471,6 +526,10 @@ class WebTiquConsole(QMainWindow):
             self.update_status(f"➕ 追加新控件到当前车间", "green")
 
         self.db.save_payload(self.payload); self.refresh_lists()
+        
+        # 抓取完后自动关掉拾取开关，防止乱点
+        if self.btn_pick.isChecked():
+            self.btn_pick.setChecked(False)
 
     def import_json(self):
         text = QApplication.clipboard().text()
