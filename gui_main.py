@@ -88,16 +88,17 @@ class ApiWorker(QThread):
             self.finished.emit(False, "网络失败", str(e))
 
 # =================================================================
-# 后台工作者 2：Playwright (支持多窗口页面选择)
+# 后台工作者 2：Playwright (跨上下文安全接管多窗口)
 # =================================================================
 class PlaywrightWorker(QThread):
     status_updated = pyqtSignal(str, str); element_captured = pyqtSignal(str, str)
     parent_crawled = pyqtSignal(str); test_result = pyqtSignal(bool, str)
     page_connected = pyqtSignal(str) 
-    pages_listed = pyqtSignal(list) # 传回所有打开的标签页列表
+    pages_listed = pyqtSignal(list) 
 
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
+        self.page = None
 
     def run(self):
         from playwright.sync_api import sync_playwright
@@ -105,8 +106,17 @@ class PlaywrightWorker(QThread):
             with sync_playwright() as p:
                 try:
                     browser = p.chromium.connect_over_cdp("http://localhost:9222")
-                    # 默认绑定第一个网页窗口
-                    self.page = browser.contexts[0].pages[0]
+                    
+                    # 强力寻找所有上下文里的页面，防崩溃
+                    all_initial_pages = []
+                    for ctx in browser.contexts:
+                        all_initial_pages.extend(ctx.pages)
+                        
+                    if not all_initial_pages:
+                        self.page = browser.contexts[0].new_page() if browser.contexts else browser.new_page()
+                    else:
+                        self.page = all_initial_pages[0]
+                        
                     self.status_updated.emit(f"✅ 已接管: {self.page.title()[:15]}...", "green")
                     self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
 
@@ -124,21 +134,30 @@ class PlaywrightWorker(QThread):
                             cmd = self.cmd_queue.get_nowait(); act = cmd[0]
                             
                             if act == "LIST_PAGES":
-                                pages = browser.contexts[0].pages
-                                titles = [f"[{i}] {p.title()[:20]}... - {p.url[:40]}" for i, p in enumerate(pages)]
+                                # 跨越所有上下文扫描所有标签页
+                                pages = []
+                                for ctx in browser.contexts:
+                                    pages.extend(ctx.pages)
+                                titles = [f"[{i}] {pg.title()[:20]}... - {pg.url[:40]}" for i, pg in enumerate(pages)]
                                 self.pages_listed.emit(titles)
                                 
                             elif act == "BIND_PAGE":
                                 idx = int(cmd[1])
-                                try:
-                                    # 解绑旧页面的监听，绑定到新页面
-                                    self.page.remove_listener("console", handle_console)
-                                    self.page = browser.contexts[0].pages[idx]
+                                all_pages = []
+                                for ctx in browser.contexts:
+                                    all_pages.extend(ctx.pages)
+                                    
+                                if idx < len(all_pages):
+                                    try:
+                                        self.page.remove_listener("console", handle_console)
+                                    except: pass
+                                    self.page = all_pages[idx]
                                     self.page.on("console", handle_console)
+                                    try:
+                                        self.page.bring_to_front() # 强制把浏览器窗口切到最前面
+                                    except: pass
                                     self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
                                     self.status_updated.emit(f"✅ 成功接管新页面", "green")
-                                except Exception as e:
-                                    self.status_updated.emit("绑定页面失败", "red")
                                     
                             elif act == "TEST_SELECTOR":
                                 sel = cmd[1].replace("'", "\\'")
@@ -154,7 +173,7 @@ class PlaywrightWorker(QThread):
                                 except Exception:
                                     self.status_updated.emit("抓取父节点失败", "red")
                         except queue.Empty: page.wait_for_timeout(50)
-                except Exception as e: self.status_updated.emit(f"❌ 端口未开启或浏览器未启动", "red")
+                except Exception as e: self.status_updated.emit(f"❌ 端口未开启或无可用窗口", "red")
         except Exception as e: self.status_updated.emit(f"Playwright 崩溃: {str(e)}", "red")
 
     def stop(self):
@@ -186,7 +205,7 @@ class WebTiquConsole(QMainWindow):
         self.worker.parent_crawled.connect(self.on_parent_crawled)
         self.worker.test_result.connect(self.on_test_result)
         self.worker.page_connected.connect(self.update_page_info)
-        self.worker.pages_listed.connect(self.on_pages_listed) # 连接页面列表返回信号
+        self.worker.pages_listed.connect(self.on_pages_listed) 
         self.worker.start()
 
     def update_status(self, text, color):
@@ -272,7 +291,6 @@ class WebTiquConsole(QMainWindow):
         btn_add = QPushButton("➕ 手动新增"); btn_add.clicked.connect(self.add_manual_task)
         btn_del = QPushButton("🗑️ 删选中"); btn_del.clicked.connect(self.batch_delete_tasks)
         
-        # 增加一列：🎯 拾取
         table = QTableWidget(0, 7)
         btn_deselect = QPushButton("⨂ 取消高亮行 (进入新增模式)")
         btn_deselect.clicked.connect(lambda: table.clearSelection())
@@ -457,15 +475,23 @@ class WebTiquConsole(QMainWindow):
             return
         user_data_dir = r"C:\selenum\AutomationProfile"
         try:
-            subprocess.Popen([chrome_path, "--remote-debugging-port=9222", f"--user-data-dir={user_data_dir}"])
-            self.update_status("🚀 Chrome 已唤醒！请点击【🔄 重连浏览器】", "green")
+            # 核心修正：自动恢复并隐藏所有恢复气泡和报错，杜绝第二窗口的产生
+            flags = [
+                chrome_path, 
+                "--remote-debugging-port=9222", 
+                f"--user-data-dir={user_data_dir}",
+                "--restore-last-session",
+                "--hide-crash-restore-bubble",
+                "--disable-infobars"
+            ]
+            subprocess.Popen(flags)
+            self.update_status("🚀 Chrome 已唤醒！正在静默恢复页面...", "green")
         except Exception as e:
             QMessageBox.critical(self, "启动失败", f"无法启动 Chrome:\n{str(e)}")
 
     def toggle_picker(self, v): self.worker.cmd_queue.put(("TOGGLE_PICK", v))
     def toggle_freeze(self, v): self.worker.cmd_queue.put(("FREEZE_PAGE", v))
     
-    # 【新增功能】：专属拾取
     def activate_pick_for_task(self, task_id):
         table, _ = self._get_active_table()
         if table:
@@ -476,14 +502,12 @@ class WebTiquConsole(QMainWindow):
         self.btn_pick.setChecked(True)
         self.update_status(f"🎯 已锁定目标，请在浏览器中点击对应元素...", "orange")
 
-    # 【新增功能】：获取所有网页窗口列表
     def request_page_list(self):
         if hasattr(self, 'worker') and self.worker.isRunning():
             self.worker.cmd_queue.put(("LIST_PAGES", None))
         else:
             QMessageBox.warning(self, "未连接", "请先启动并重连浏览器！")
 
-    # 【新增功能】：弹出下拉框让用户选择绑定哪个页面
     def on_pages_listed(self, page_list):
         if not page_list: return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
         choice, ok = QInputDialog.getItem(self, "绑定浏览器标签页", "请选择你要接管的网页窗口:", page_list, 0, False)
@@ -527,7 +551,6 @@ class WebTiquConsole(QMainWindow):
 
         self.db.save_payload(self.payload); self.refresh_lists()
         
-        # 抓取完后自动关掉拾取开关，防止乱点
         if self.btn_pick.isChecked():
             self.btn_pick.setChecked(False)
 
