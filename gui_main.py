@@ -6,6 +6,7 @@ import os
 import subprocess
 import copy
 import time
+import traceback
 from dataclasses import asdict
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QPushButton, QLabel, QMessageBox, QDialog, QTextEdit, QFormLayout, 
@@ -95,32 +96,32 @@ class PlaywrightWorker(QThread):
     parent_crawled = pyqtSignal(str); test_result = pyqtSignal(bool, str)
     page_connected = pyqtSignal(str) 
     pages_listed = pyqtSignal(list) 
+    error_logged = pyqtSignal(str) # 【新增信号】：回传完整报错追踪信息
 
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
         self.page = None
-        self.available_pages = [] # 保存真正的网页列表
+        self.available_pages = [] 
 
     def run(self):
         from playwright.sync_api import sync_playwright
         try:
             with sync_playwright() as p:
                 browser = None
-                # 【核心修复 1】：加入智能重试机制，最多等待 8 秒
                 for attempt in range(8):
                     try:
                         browser = p.chromium.connect_over_cdp("http://localhost:9222")
                         break
                     except Exception:
                         if not self.running: return
-                        time.sleep(1) # 等待1秒后重试
+                        time.sleep(1) 
                 
                 if not browser:
-                    self.status_updated.emit("❌ 端口未开启或浏览器启动过慢", "red")
+                    self.status_updated.emit("❌ 端口未开启或浏览器慢 (点击看日志)", "red")
+                    self.error_logged.emit("Playwright 连接 CDP (http://localhost:9222) 失败。\n可能原因：\n1. Chrome 尚未完全启动。\n2. 后台存在旧的残留僵尸 Chrome 进程占用了 9222 端口，请打开任务管理器强制结束所有 chrome.exe 后重试。")
                     return
 
                 try:
-                    # 【核心修复 2】：过滤掉 chrome:// 和插件后台等垃圾页面
                     all_initial_pages = []
                     for ctx in browser.contexts:
                         for pg in ctx.pages:
@@ -152,7 +153,6 @@ class PlaywrightWorker(QThread):
                                 self.available_pages = []
                                 for ctx in browser.contexts:
                                     for pg in ctx.pages:
-                                        # 过滤隐藏后台页面
                                         if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://'):
                                             self.available_pages.append(pg)
                                             
@@ -185,10 +185,15 @@ class PlaywrightWorker(QThread):
                                     html = self.page.evaluate(cmd[1])
                                     self.parent_crawled.emit(html or "未找到节点")
                                 except Exception:
-                                    self.status_updated.emit("抓取父节点失败", "red")
+                                    self.status_updated.emit("抓取父节点失败 (点击查看)", "red")
+                                    self.error_logged.emit(traceback.format_exc())
                         except queue.Empty: page.wait_for_timeout(50)
-                except Exception as e: self.status_updated.emit(f"❌ 通讯异常", "red")
-        except Exception as e: self.status_updated.emit(f"Playwright 崩溃: {str(e)}", "red")
+                except Exception as e: 
+                    self.status_updated.emit(f"❌ 通讯异常 (点击查看日志)", "red")
+                    self.error_logged.emit(traceback.format_exc())
+        except Exception as e: 
+            self.status_updated.emit(f"Playwright 崩溃 (点击查看日志)", "red")
+            self.error_logged.emit(traceback.format_exc())
 
     def stop(self):
         self.running = False
@@ -206,8 +211,9 @@ class WebTiquConsole(QMainWindow):
         self.payload = self.db.load_payload(self.db.get_last_active_site())
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
         self.preview_dialog = None
-        self.init_ui(); self.refresh_lists()
+        self.last_error_log = "" # 保存最后一次的后台报错信息
         
+        self.init_ui(); self.refresh_lists()
         self.launch_chrome()
         QTimer.singleShot(1500, self.start_worker)
 
@@ -223,11 +229,35 @@ class WebTiquConsole(QMainWindow):
         self.worker.test_result.connect(self.on_test_result)
         self.worker.page_connected.connect(self.update_page_info)
         self.worker.pages_listed.connect(self.on_pages_listed) 
+        self.worker.error_logged.connect(self.log_error) # 绑定错误拦截信号
         self.worker.start()
 
+    # 【新增函数 1】：记录错误
+    def log_error(self, err_str):
+        self.last_error_log = err_str
+
+    # 【新增函数 2】：弹出错误日志窗口
+    def show_error_log(self):
+        if self.last_error_log:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("后台错误日志详单")
+            dlg.resize(700, 450)
+            lay = QVBoxLayout(dlg)
+            text = QTextEdit(self.last_error_log)
+            text.setReadOnly(True)
+            text.setStyleSheet("font-family: Consolas; background: #f5f5f5; color: #d32f2f; font-size: 13px;")
+            lay.addWidget(text)
+            btn_copy = QPushButton("📋 复制日志")
+            btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(text.toPlainText()))
+            lay.addWidget(btn_copy)
+            dlg.exec()
+        else:
+            QMessageBox.information(self, "日志", "后台运行正常，当前没有任何异常错误日志。")
+
     def update_status(self, text, color):
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+        # 将左下角改造成点击显示日志
+        self.status_btn.setText(text)
+        self.status_btn.setStyleSheet(f"color: {color}; font-weight: bold; border: none; text-align: left; padding: 0px;")
 
     def update_page_info(self, info_str):
         self.page_info_btn.setText(f"🔗 页面: {info_str}")
@@ -282,7 +312,15 @@ class WebTiquConsole(QMainWindow):
         pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
         status_bar_lay = QHBoxLayout()
-        self.status_label = QLabel("流水线准备就绪...")
+        
+        # 【核心修改】：状态文本变成可点击的按钮，方便查看报错堆栈
+        self.status_btn = QPushButton("流水线准备就绪...")
+        self.status_btn.setStyleSheet("border: none; text-align: left; padding: 0px;")
+        self.status_btn.setFlat(True)
+        self.status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_btn.setToolTip("点击查看后台日志")
+        self.status_btn.clicked.connect(self.show_error_log)
+        
         self.btn_bind_page = QPushButton("📑 切换绑定页面")
         self.btn_bind_page.setStyleSheet("background-color: #e3f2fd; font-weight: bold;")
         self.btn_bind_page.clicked.connect(self.request_page_list)
@@ -294,7 +332,7 @@ class WebTiquConsole(QMainWindow):
         self.page_info_btn.setToolTip("点击即可复制页面标题和网址")
         self.page_info_btn.clicked.connect(self.copy_page_info)
         
-        status_bar_lay.addWidget(self.status_label)
+        status_bar_lay.addWidget(self.status_btn)
         status_bar_lay.addStretch()
         status_bar_lay.addWidget(self.btn_bind_page)
         status_bar_lay.addWidget(self.page_info_btn)
@@ -507,6 +545,7 @@ class WebTiquConsole(QMainWindow):
             subprocess.Popen(flags)
             self.update_status("🚀 Chrome 已唤醒！正在静默接管页面...", "green")
         except Exception as e:
+            self.log_error(traceback.format_exc())
             QMessageBox.critical(self, "启动失败", f"无法启动 Chrome:\n{str(e)}")
 
     def toggle_picker(self, v): self.worker.cmd_queue.put(("TOGGLE_PICK", v))
@@ -724,7 +763,7 @@ class WebTiquConsole(QMainWindow):
         try:
             resp = requests.post(url.strip().rstrip('/') + '/chat/completions', headers={"Authorization": f"Bearer {key.strip()}"}, json={"model": model.strip(), "messages": [{"role": "user", "content": "你好，请回复OK"}]}, timeout=10)
             if resp.status_code == 200: QMessageBox.information(self, "成功", "通讯正常！")
-            else: QMessageBox.critical(self, "失败", f"状态码: {resp.status_code}")https://github.com/kdsn2002/webqu/tree/2026-4-20--10-50-56
+            else: QMessageBox.critical(self, "失败", f"状态码: {resp.status_code}")
         except Exception as e: QMessageBox.critical(self, "异常", str(e))
         
     def open_history(self): HistoryDialog(self.db, self).exec()
