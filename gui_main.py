@@ -99,17 +99,33 @@ class PlaywrightWorker(QThread):
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
         self.page = None
+        self.available_pages = [] # 保存真正的网页列表
 
     def run(self):
         from playwright.sync_api import sync_playwright
         try:
             with sync_playwright() as p:
+                browser = None
+                # 【核心修复 1】：加入智能重试机制，最多等待 8 秒
+                for attempt in range(8):
+                    try:
+                        browser = p.chromium.connect_over_cdp("http://localhost:9222")
+                        break
+                    except Exception:
+                        if not self.running: return
+                        time.sleep(1) # 等待1秒后重试
+                
+                if not browser:
+                    self.status_updated.emit("❌ 端口未开启或浏览器启动过慢", "red")
+                    return
+
                 try:
-                    browser = p.chromium.connect_over_cdp("http://localhost:9222")
-                    
+                    # 【核心修复 2】：过滤掉 chrome:// 和插件后台等垃圾页面
                     all_initial_pages = []
                     for ctx in browser.contexts:
-                        all_initial_pages.extend(ctx.pages)
+                        for pg in ctx.pages:
+                            if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://'):
+                                all_initial_pages.append(pg)
                         
                     if not all_initial_pages:
                         self.page = browser.contexts[0].new_page() if browser.contexts else browser.new_page()
@@ -133,23 +149,23 @@ class PlaywrightWorker(QThread):
                             cmd = self.cmd_queue.get_nowait(); act = cmd[0]
                             
                             if act == "LIST_PAGES":
-                                pages = []
+                                self.available_pages = []
                                 for ctx in browser.contexts:
-                                    pages.extend(ctx.pages)
-                                titles = [f"[{i}] {pg.title()[:20]}... - {pg.url[:40]}" for i, pg in enumerate(pages)]
+                                    for pg in ctx.pages:
+                                        # 过滤隐藏后台页面
+                                        if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://'):
+                                            self.available_pages.append(pg)
+                                            
+                                titles = [f"[{i}] {pg.title()[:20]}... - {pg.url[:40]}" for i, pg in enumerate(self.available_pages)]
                                 self.pages_listed.emit(titles)
                                 
                             elif act == "BIND_PAGE":
                                 idx = int(cmd[1])
-                                all_pages = []
-                                for ctx in browser.contexts:
-                                    all_pages.extend(ctx.pages)
-                                    
-                                if idx < len(all_pages):
+                                if idx < len(self.available_pages):
                                     try:
                                         self.page.remove_listener("console", handle_console)
                                     except: pass
-                                    self.page = all_pages[idx]
+                                    self.page = self.available_pages[idx]
                                     self.page.on("console", handle_console)
                                     try:
                                         self.page.bring_to_front()
@@ -171,7 +187,7 @@ class PlaywrightWorker(QThread):
                                 except Exception:
                                     self.status_updated.emit("抓取父节点失败", "red")
                         except queue.Empty: page.wait_for_timeout(50)
-                except Exception as e: self.status_updated.emit(f"❌ 端口未开启或无可用窗口", "red")
+                except Exception as e: self.status_updated.emit(f"❌ 通讯异常", "red")
         except Exception as e: self.status_updated.emit(f"Playwright 崩溃: {str(e)}", "red")
 
     def stop(self):
@@ -184,7 +200,6 @@ class PlaywrightWorker(QThread):
 class WebTiquConsole(QMainWindow):
     def __init__(self):
         super().__init__()
-        # 【修改点 1】：项目名称已更新为 webqu
         self.setWindowTitle("webqu 控制塔 (五车间流水线版)")
         self.resize(950, 850); self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
         self.db = TaskDBManager()
@@ -193,12 +208,11 @@ class WebTiquConsole(QMainWindow):
         self.preview_dialog = None
         self.init_ui(); self.refresh_lists()
         
-        # 【修改点 2】：自动随 GUI 唤醒浏览器，延迟 1.5 秒后自动连线接管！
         self.launch_chrome()
         QTimer.singleShot(1500, self.start_worker)
 
     def start_worker(self):
-        self.update_status("正在连接 9222 端口...", "orange")
+        self.update_status("正在连接浏览器后台...", "orange")
         if hasattr(self, 'worker') and self.worker.isRunning():
             self.worker.stop()
             
@@ -219,7 +233,6 @@ class WebTiquConsole(QMainWindow):
         self.page_info_btn.setText(f"🔗 页面: {info_str}")
         self.page_info_btn.setStyleSheet("color: #1565c0; font-weight: bold; border: none; text-align: left; padding: 0px;")
 
-    # 【新增点 3】：一键复制页面信息函数
     def copy_page_info(self):
         text = self.page_info_btn.text().replace("🔗 页面: ", "")
         if text and text != "未连接":
@@ -274,7 +287,6 @@ class WebTiquConsole(QMainWindow):
         self.btn_bind_page.setStyleSheet("background-color: #e3f2fd; font-weight: bold;")
         self.btn_bind_page.clicked.connect(self.request_page_list)
         
-        # 【修改点 4】：将标签改为扁平化按钮，实现点击复制！
         self.page_info_btn = QPushButton("🔗 页面: 未连接")
         self.page_info_btn.setStyleSheet("color: gray; font-weight: bold; border: none; text-align: left; padding: 0px;")
         self.page_info_btn.setFlat(True)
@@ -470,7 +482,6 @@ class WebTiquConsole(QMainWindow):
             self.update_status("❌ AI 请求失败", "red")
             QMessageBox.critical(self, "AI 失败", msg)
 
-    # ---------------- 所有交互辅助功能 ----------------
     def launch_chrome(self): 
         paths = [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -483,7 +494,6 @@ class WebTiquConsole(QMainWindow):
             return
         user_data_dir = r"C:\selenum\AutomationProfile"
         try:
-            # 加入禁用弹窗、防多开锁定限制等关键参数
             flags = [
                 chrome_path, 
                 "--remote-debugging-port=9222", 
@@ -512,7 +522,6 @@ class WebTiquConsole(QMainWindow):
         self.btn_pick.setChecked(True)
         self.update_status(f"🎯 已锁定目标，请在浏览器中点击对应元素...", "orange")
 
-    # 【修改点】：如果后台连接断开，切换页面时自动在后台重新启动 Worker 并尝试拿列表，杜绝死循环弹窗！
     def request_page_list(self):
         if hasattr(self, 'worker') and self.worker.isRunning():
             self.worker.cmd_queue.put(("LIST_PAGES", None))
