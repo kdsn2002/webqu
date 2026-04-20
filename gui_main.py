@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QPushButton, QLabel, QMessageBox, QDialog, QTextEdit, QFormLayout, 
                              QLineEdit, QSplitter, QInputDialog, QTableWidget, QTableWidgetItem, 
                              QHeaderView, QAbstractItemView, QListWidget, QTabWidget, QComboBox)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings, QTimer
 from PyQt6.QtGui import QColor, QBrush, QFont
 
 from db_manager import TaskDBManager, TaskPayload, Task, PageMaterial, ExportMeta
@@ -88,7 +88,7 @@ class ApiWorker(QThread):
             self.finished.emit(False, "网络失败", str(e))
 
 # =================================================================
-# 后台工作者 2：Playwright (跨上下文安全接管多窗口)
+# 后台工作者 2：Playwright
 # =================================================================
 class PlaywrightWorker(QThread):
     status_updated = pyqtSignal(str, str); element_captured = pyqtSignal(str, str)
@@ -107,7 +107,6 @@ class PlaywrightWorker(QThread):
                 try:
                     browser = p.chromium.connect_over_cdp("http://localhost:9222")
                     
-                    # 强力寻找所有上下文里的页面，防崩溃
                     all_initial_pages = []
                     for ctx in browser.contexts:
                         all_initial_pages.extend(ctx.pages)
@@ -134,7 +133,6 @@ class PlaywrightWorker(QThread):
                             cmd = self.cmd_queue.get_nowait(); act = cmd[0]
                             
                             if act == "LIST_PAGES":
-                                # 跨越所有上下文扫描所有标签页
                                 pages = []
                                 for ctx in browser.contexts:
                                     pages.extend(ctx.pages)
@@ -154,7 +152,7 @@ class PlaywrightWorker(QThread):
                                     self.page = all_pages[idx]
                                     self.page.on("console", handle_console)
                                     try:
-                                        self.page.bring_to_front() # 强制把浏览器窗口切到最前面
+                                        self.page.bring_to_front()
                                     except: pass
                                     self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
                                     self.status_updated.emit(f"✅ 成功接管新页面", "green")
@@ -186,13 +184,18 @@ class PlaywrightWorker(QThread):
 class WebTiquConsole(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("webTiqu 控制塔 (五车间流水线版)")
+        # 【修改点 1】：项目名称已更新为 webqu
+        self.setWindowTitle("webqu 控制塔 (五车间流水线版)")
         self.resize(950, 850); self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
         self.db = TaskDBManager()
         self.payload = self.db.load_payload(self.db.get_last_active_site())
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
         self.preview_dialog = None
-        self.init_ui(); self.refresh_lists(); self.start_worker()
+        self.init_ui(); self.refresh_lists()
+        
+        # 【修改点 2】：自动随 GUI 唤醒浏览器，延迟 1.5 秒后自动连线接管！
+        self.launch_chrome()
+        QTimer.singleShot(1500, self.start_worker)
 
     def start_worker(self):
         self.update_status("正在连接 9222 端口...", "orange")
@@ -213,8 +216,15 @@ class WebTiquConsole(QMainWindow):
         self.status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
 
     def update_page_info(self, info_str):
-        self.page_info_label.setText(f"🔗 页面: {info_str}")
-        self.page_info_label.setStyleSheet("color: #1565c0; font-weight: bold;")
+        self.page_info_btn.setText(f"🔗 页面: {info_str}")
+        self.page_info_btn.setStyleSheet("color: #1565c0; font-weight: bold; border: none; text-align: left; padding: 0px;")
+
+    # 【新增点 3】：一键复制页面信息函数
+    def copy_page_info(self):
+        text = self.page_info_btn.text().replace("🔗 页面: ", "")
+        if text and text != "未连接":
+            QApplication.clipboard().setText(text)
+            self.update_status("✅ 页面信息已复制到剪贴板", "green")
 
     def on_test_result(self, success, msg):
         if success: self.update_status(msg, "green")
@@ -226,7 +236,6 @@ class WebTiquConsole(QMainWindow):
         container = QWidget(); self.setCentralWidget(container)
         main_layout = QVBoxLayout(container)
 
-        # 顶部工具栏
         top_lay = QHBoxLayout()
         self.btn_chrome = QPushButton("🚀 启动 Chrome"); self.btn_chrome.clicked.connect(self.launch_chrome)
         self.btn_conn = QPushButton("🔄 重连浏览器"); self.btn_conn.clicked.connect(self.start_worker)
@@ -236,7 +245,6 @@ class WebTiquConsole(QMainWindow):
         top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
         main_layout.addLayout(top_lay)
 
-        # 项目信息区
         header_lay = QHBoxLayout()
         self.title_label = QLabel(f"项目: {self.payload.site_key}")
         self.title_label.setStyleSheet("font-weight: bold; font-size: 14px;")
@@ -245,7 +253,6 @@ class WebTiquConsole(QMainWindow):
         header_lay.addWidget(self.title_label); header_lay.addWidget(self.btn_switch_proj); header_lay.addStretch(); header_lay.addWidget(self.btn_clear)
         main_layout.addLayout(header_lay)
 
-        # 核心：五大车间标签
         self.tabs = QTabWidget(); main_layout.addWidget(self.tabs)
         
         self.tab_single = QWidget(); self.init_collect_tab(self.tab_single, "pending"); self.tabs.addTab(self.tab_single, "📥 单个采集")
@@ -256,28 +263,31 @@ class WebTiquConsole(QMainWindow):
 
         self.tabs.currentChanged.connect(lambda idx: self.refresh_lists())
 
-        # 底部拾取控制区
         pick_lay = QHBoxLayout()
         self.btn_pick = QPushButton("⚪ 拾取开关：关"); self.btn_pick.setCheckable(True); self.btn_pick.toggled.connect(self.toggle_picker)
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
         pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
-        # 底部状态栏 (增强显示与绑定按钮)
         status_bar_lay = QHBoxLayout()
         self.status_label = QLabel("流水线准备就绪...")
         self.btn_bind_page = QPushButton("📑 切换绑定页面")
         self.btn_bind_page.setStyleSheet("background-color: #e3f2fd; font-weight: bold;")
         self.btn_bind_page.clicked.connect(self.request_page_list)
-        self.page_info_label = QLabel("🔗 页面: 未连接")
-        self.page_info_label.setStyleSheet("color: gray; font-weight: bold;")
+        
+        # 【修改点 4】：将标签改为扁平化按钮，实现点击复制！
+        self.page_info_btn = QPushButton("🔗 页面: 未连接")
+        self.page_info_btn.setStyleSheet("color: gray; font-weight: bold; border: none; text-align: left; padding: 0px;")
+        self.page_info_btn.setFlat(True)
+        self.page_info_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.page_info_btn.setToolTip("点击即可复制页面标题和网址")
+        self.page_info_btn.clicked.connect(self.copy_page_info)
         
         status_bar_lay.addWidget(self.status_label)
         status_bar_lay.addStretch()
         status_bar_lay.addWidget(self.btn_bind_page)
-        status_bar_lay.addWidget(self.page_info_label)
+        status_bar_lay.addWidget(self.page_info_btn)
         main_layout.addLayout(status_bar_lay)
 
-    # ---------------- 动态构建标签页 ----------------
     def init_collect_tab(self, parent, status_filter):
         lay = QVBoxLayout(parent)
         tool_lay = QHBoxLayout()
@@ -339,7 +349,6 @@ class WebTiquConsole(QMainWindow):
         btn_ai.clicked.connect(self.call_final_ai)
         lay.addWidget(btn_ai)
 
-    # ---------------- 业务流转逻辑 ----------------
     def switch_project(self):
         name, ok = QInputDialog.getText(self, "切换/新建项目", "输入你想切换或新建的项目名称:", text=self.payload.site_key)
         if ok and name.strip():
@@ -430,7 +439,6 @@ class WebTiquConsole(QMainWindow):
         self.db.save_payload(self.payload); self.refresh_lists()
         self.tabs.setCurrentIndex(1)
 
-    # ---------------- AI 最终生成 ----------------
     def call_final_ai(self):
         checked_ids = []
         for i in range(self.table_passed.rowCount()):
@@ -475,17 +483,19 @@ class WebTiquConsole(QMainWindow):
             return
         user_data_dir = r"C:\selenum\AutomationProfile"
         try:
-            # 核心修正：自动恢复并隐藏所有恢复气泡和报错，杜绝第二窗口的产生
+            # 加入禁用弹窗、防多开锁定限制等关键参数
             flags = [
                 chrome_path, 
                 "--remote-debugging-port=9222", 
                 f"--user-data-dir={user_data_dir}",
                 "--restore-last-session",
                 "--hide-crash-restore-bubble",
-                "--disable-infobars"
+                "--disable-infobars",
+                "--no-first-run",
+                "--no-default-browser-check"
             ]
             subprocess.Popen(flags)
-            self.update_status("🚀 Chrome 已唤醒！正在静默恢复页面...", "green")
+            self.update_status("🚀 Chrome 已唤醒！正在静默接管页面...", "green")
         except Exception as e:
             QMessageBox.critical(self, "启动失败", f"无法启动 Chrome:\n{str(e)}")
 
@@ -502,11 +512,13 @@ class WebTiquConsole(QMainWindow):
         self.btn_pick.setChecked(True)
         self.update_status(f"🎯 已锁定目标，请在浏览器中点击对应元素...", "orange")
 
+    # 【修改点】：如果后台连接断开，切换页面时自动在后台重新启动 Worker 并尝试拿列表，杜绝死循环弹窗！
     def request_page_list(self):
         if hasattr(self, 'worker') and self.worker.isRunning():
             self.worker.cmd_queue.put(("LIST_PAGES", None))
         else:
-            QMessageBox.warning(self, "未连接", "请先启动并重连浏览器！")
+            self.start_worker()
+            QMessageBox.information(self, "重连中", "后台端口已断开，现已自动发起重连，请一秒后重试切换！")
 
     def on_pages_listed(self, page_list):
         if not page_list: return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
