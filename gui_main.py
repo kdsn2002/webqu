@@ -59,21 +59,19 @@ class HistoryDialog(QDialog):
 class ApiWorker(QThread):
     finished = pyqtSignal(bool, str, str) 
 
-    def __init__(self, api_key, base_url, model, user_prompt, payload_json):
+    def __init__(self, api_key, base_url, model, system_prompt, user_payload_json):
         super().__init__()
         self.api_key, self.base_url, self.model = api_key, base_url, model
-        self.user_prompt = user_prompt
-        self.payload_json = payload_json
+        self.system_prompt = system_prompt
+        self.user_payload_json = user_payload_json
 
     def run(self):
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        system_prompt = f"你是一个网页自动化专家。用户会提供一组已经过人工验收的控件 HTML 片段。请根据用户的【特定要求】生成最终的代码或选择器 JSON。\n要求：{self.user_prompt}"
-        
         data = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": self.payload_json}
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": self.user_payload_json}
             ],
             "response_format": {"type": "json_object"}
         }
@@ -354,10 +352,12 @@ class WebTiquConsole(QMainWindow):
             self.update_status("✅ 页面信息已复制到剪贴板", "green")
 
     def on_test_result(self, success, msg):
-        if success: self.update_status(msg, "green")
+        if success:
+            self.update_status("验收测试跑通！", "green")
+            QMessageBox.information(self, "📊 验收指标报告", f"✅ 节点命中成功！\n\n验收结果对象矩阵：\n{msg}")
         else:
-            self.update_status(msg, "red")
-            QMessageBox.warning(self, "高亮失败", msg)
+            self.update_status(f"验收失败", "red")
+            QMessageBox.warning(self, "❌ 验收失败", f"反馈信息：\n{msg}")
 
     def init_ui(self):
         container = QWidget(); self.setCentralWidget(container)
@@ -460,9 +460,20 @@ class WebTiquConsole(QMainWindow):
 
     def init_verify_tab(self):
         lay = QVBoxLayout(self.tab_verify)
-        self.table_verify = QTableWidget(0, 5); self.table_verify.setHorizontalHeaderLabels(["态", "节点信息", "🧪 测试", "✅ 通过", "❌ 问题"])
+        
+        # 新增 AI 提炼控制区
+        ai_lay = QHBoxLayout()
+        btn_ai = QPushButton("🤖 1. 呼叫 DeepSeek 提炼选中控件")
+        btn_ai.setStyleSheet("background-color: #e1bee7; font-weight: bold; padding: 10px; font-size: 14px;")
+        btn_ai.clicked.connect(self.call_verify_ai)
+        ai_lay.addWidget(btn_ai)
+        lay.addLayout(ai_lay)
+        
+        self.table_verify = QTableWidget(0, 5)
+        self.table_verify.setHorizontalHeaderLabels(["态", "节点信息", "🧪 2. 透明测试", "✅ 通过", "❌ 问题"])
         self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.table_verify.setColumnWidth(0, 30); self.table_verify.setColumnWidth(1, 450)
+        self.table_verify.setColumnWidth(0, 30)
+        self.table_verify.setColumnWidth(1, 450)
         self.table_verify.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_verify.verticalHeader().setVisible(False)
         lay.addWidget(self.table_verify)
@@ -600,10 +611,75 @@ class WebTiquConsole(QMainWindow):
 
         for t in tasks: t.raw_html = t.raw_html[:2500] 
         
+        system_p = "你是一个网页自动化专家。用户会提供一组已经过人工验收的控件对象。请根据用户的【特定要求】生成最终的代码或数据。"
+        user_p = f"要求：{prompt}\n\n输入验收成果库：\n{json.dumps([asdict(t) for t in tasks], ensure_ascii=False)}"
+        
         self.update_status(f"🤖 呼叫 AI 进行终极加工...", "purple")
-        self.api_thread = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], prompt, json.dumps([asdict(t) for t in tasks]))
+        self.api_thread = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_p, user_p)
         self.api_thread.finished.connect(self.on_ai_final)
         self.api_thread.start()
+
+    def call_verify_ai(self):
+        current_row = self.table_verify.currentRow()
+        if current_row < 0: return QMessageBox.warning(self, "未选中", "请先在下方列表中选中一个要提炼的控件！")
+        
+        task_id = self.table_verify.item(current_row, 1).data(Qt.ItemDataRole.UserRole)
+        task = next((t for t in self.payload.tasks if t.id == task_id), None)
+        if not task: return
+        
+        op_map = {"可输入": "input", "可点击": "click", "点击后状态变化": "click"}
+        expected_op = op_map.get(task.verify_mode, "read")
+        
+        input_json = {
+            "role_name": task.role,
+            "expected_op": expected_op,
+            "raw_evidence": {
+                "visible_text": [task.name],
+                "dom_snippets": [task.raw_html[:1500]],
+                "aria_hints": [],
+                "placeholder_hints": [],
+                "candidate_selectors": [task.raw_path],
+                "screenshot_note": task.hint or ""
+            }
+        }
+        
+        system_prompt = """你现在是控件钥匙生成器，不负责动作执行，不负责归属，不负责写测试脚本。
+你的任务：根据我提供的 role_name、expected_op 和 raw_evidence，返回一个可供本地 GUI 验收的控件候选。
+要求：
+1. 只返回 JSON，不要解释，不要 markdown。
+2. 必须原样回传 role_name 和 expected_op。
+3. selector_type 只能是 css 或 xpath。
+4. normalized_selector 给主选择器。
+5. fallback_selectors 给备选选择器数组，没有就返回空数组。
+6. confidence 用 0 到 1 的小数。
+7. evidence 用一句简短理由。
+8. 返回内容必须能直接进入本地验收模块。"""
+
+        settings = self.db.load_api_settings()
+        if not settings.get("api_key"): return QMessageBox.warning(self, "无 API Key", "请先配置 API！")
+
+        self.update_status(f"🤖 正在呼叫 DeepSeek 提炼 [{task.name}]...", "purple")
+        self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_prompt, json.dumps(input_json))
+        self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, task_id))
+        self.api_thread_verify.start()
+
+    def on_verify_ai_final(self, success, msg, content, task_id):
+        if success:
+            try:
+                ai_result = json.loads(content)
+                for t in self.payload.tasks:
+                    if t.id == task_id:
+                        t.final_selector = ai_result.get("normalized_selector", "")
+                        t.note = json.dumps(ai_result, ensure_ascii=False) # 借用 note 存储完整的 AI 验收填装包
+                        break
+                self.db.save_payload(self.payload)
+                self.refresh_lists()
+                self.update_status("✅ 提炼成功！请点击测试进行透明验收", "green")
+                QMessageBox.information(self, "提炼成功", f"DeepSeek 协议返回内容：\n\n{content}")
+            except Exception as e:
+                QMessageBox.warning(self, "JSON 解析失败", f"大模型未返回标准 JSON:\n{str(e)}\n\n原文：\n{content}")
+        else:
+            QMessageBox.critical(self, "AI 请求失败", msg)
 
     def on_ai_final(self, success, msg, content):
         if success:
@@ -672,12 +748,86 @@ class WebTiquConsole(QMainWindow):
 
     def test_captured_node(self, tid):
         t = next((x for x in self.payload.tasks if x.id == tid), None)
-        if t and t.final_selector:
-            self.worker.cmd_queue.put(("TEST_SELECTOR", t.final_selector))
-        elif t and t.raw_path:
-            self.worker.cmd_queue.put(("TEST_SELECTOR", t.raw_path))
+        
+        # 读取 AI 验收填装包，如果没有则生成生肉 Fallback
+        ai_json_str = t.note if t.note and t.note.startswith('{') else "{}"
+        fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
+        if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
+        
+        # 生成透明测试 JS，严格对接验收规则
+        js_code = f"""
+document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
+    e.classList.remove('webtiqu-highlight');
+    e.style.outline = '';
+    e.style.backgroundColor = '';
+}});
+
+let ai_json = {ai_json_str or "{}"};
+let sel = ai_json.normalized_selector || `{fallback_sel}`;
+let sel_type = ai_json.selector_type || '';
+let expected_op = ai_json.expected_op || 'read';
+
+let els = [];
+try {{
+    if (sel_type === 'xpath' || sel.startsWith('/') || sel.startsWith('(')) {{
+        let nodes = document.evaluate(sel, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        for (let i = 0; i < nodes.snapshotLength; i++) els.push(nodes.snapshotItem(i));
+    }} else {{
+        els = Array.from(document.querySelectorAll(sel));
+    }}
+}} catch(e) {{
+    console.log('TEST_FAIL|选择器语法错误: ' + e.message);
+}}
+
+let result = {{ exists: false, visible: false, clickable: false, editable: false, text_readable: false, error: "" }};
+
+if(els.length > 0) {{
+    let el = els[0];
+    result.exists = true;
+    
+    let rect = el.getBoundingClientRect();
+    let style = window.getComputedStyle(el);
+    result.visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
+    
+    if (expected_op === 'click') result.clickable = result.visible && !el.disabled && style.pointerEvents !== 'none';
+    if (expected_op === 'input') result.editable = result.visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+    if (expected_op === 'read') result.text_readable = (el.innerText || el.textContent || el.value) ? true : false;
+    
+    els.forEach(e => {{
+        e.classList.add('webtiqu-highlight');
+        e.style.outline = '5px solid green';
+        e.style.backgroundColor = 'rgba(0, 255, 0, 0.2)';
+    }});
+    el.scrollIntoView({{behavior: "smooth", block: "center"}});
+    
+    console.log('TEST_SUCCESS|\\n' + JSON.stringify(result, null, 2));
+}} else {{
+    result.error = "未在页面找到匹配的节点";
+    console.log('TEST_FAIL|' + JSON.stringify(result));
+}}
+"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("🔬 控件透明验收逻辑室 (JS 可编辑)")
+        dlg.resize(800, 550)
+        lay = QVBoxLayout(dlg)
+        
+        if ai_json_str != "{}":
+            lay.addWidget(QLabel("<b>📦 状态：已装载 DeepSeek 验收包！</b> 本地代码已根据预期目标智能自适应。"))
         else:
-            QMessageBox.warning(self, "警告", "该节点没有选择器或路径可供测试！")
+            lay.addWidget(QLabel("<b>⚠️ 状态：未进行 AI 提炼！</b> 降级使用抓取的原始生肉进行保底测试。"))
+            
+        lay.addWidget(QLabel("👇 即将发往浏览器的审查探针代码，执行验收判定协议："))
+        
+        edit_js = QTextEdit()
+        edit_js.setPlainText(js_code.strip())
+        edit_js.setStyleSheet("font-family: Consolas; background: #2b2b2b; color: #a9b7c6; font-size: 14px; padding: 10px;")
+        lay.addWidget(edit_js)
+        
+        btn_run = QPushButton("🚀 在当前绑定网页中注入并执行验收判定")
+        btn_run.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 12px; font-size: 14px;")
+        btn_run.clicked.connect(lambda: [self.worker.cmd_queue.put(("EXECUTE_TEST_JS", edit_js.toPlainText())), dlg.accept()])
+        lay.addWidget(btn_run)
+        dlg.exec()
 
     def _get_active_table(self):
         idx = self.tabs.currentIndex()
