@@ -177,16 +177,15 @@ class PlaywrightWorker(QThread):
                                 sel = cmd[1].replace("'", "\\'")
                                 self.page.evaluate(f"document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); console.log('TEST_SUCCESS|'+els.length)}}")
                             elif act == "TOGGLE_PICK":
-                                # 【修复点】：修复了 JS 代码中 bool 变量大写导致的 ReferenceError 崩溃问题，改为 window.__injected=true
                                 self.page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=true; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
                             elif act == "FREEZE_PAGE":
                                 self.page.evaluate("if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()")
-                            elif act == "CRAWL_UP":
+                            elif act in ["CRAWL_UP", "CRAWL_NODE"]:
                                 try:
                                     html = self.page.evaluate(cmd[1])
                                     self.parent_crawled.emit(html or "未找到节点")
                                 except Exception:
-                                    self.status_updated.emit("抓取父节点失败 (点击查看)", "red")
+                                    self.status_updated.emit("抓取层级节点失败 (点击查看)", "red")
                                     self.error_logged.emit(traceback.format_exc())
                         except queue.Empty:
                             if self.page and not self.page.is_closed():
@@ -217,6 +216,7 @@ class WebTiquConsole(QMainWindow):
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
         self.preview_dialog = None
         self.last_error_log = "" 
+        self._locked_task_id = None 
         
         self.init_ui(); self.refresh_lists()
         self.launch_chrome()
@@ -361,7 +361,7 @@ class WebTiquConsole(QMainWindow):
 
         table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "🎯", "查", "改", "删"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        table.setColumnWidth(0, 30); table.setColumnWidth(1, 30); table.setColumnWidth(2, 360)
+        table.setColumnWidth(0, 30); table.setColumnWidth(1, 30); table.setColumnWidth(2, 450)
         table.setColumnWidth(3, 40); table.setColumnWidth(4, 40); table.setColumnWidth(5, 40); table.setColumnWidth(6, 40)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -380,13 +380,17 @@ class WebTiquConsole(QMainWindow):
         lay = QVBoxLayout(self.tab_verify)
         self.table_verify = QTableWidget(0, 5); self.table_verify.setHorizontalHeaderLabels(["态", "节点信息", "🧪 测试", "✅ 通过", "❌ 问题"])
         self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.table_verify.setColumnWidth(0, 30); self.table_verify.setColumnWidth(1, 400)
+        self.table_verify.setColumnWidth(0, 30); self.table_verify.setColumnWidth(1, 450)
         self.table_verify.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_verify.verticalHeader().setVisible(False)
         lay.addWidget(self.table_verify)
 
     def init_result_tab(self):
         lay = QVBoxLayout(self.tab_result)
+        lbl = QLabel("📌 此处仅显示在【控件验收】中点击了 ✅ 通过 的控件！若为空，请先去验收区通过控件。")
+        lbl.setStyleSheet("color: #d32f2f; font-weight: bold;")
+        lay.addWidget(lbl)
+        
         self.table_passed = QTableWidget(0, 3); self.table_passed.setHorizontalHeaderLabels(["☑", "控件名", "角色/类型"])
         self.table_passed.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_passed.setColumnWidth(0, 30); self.table_passed.setColumnWidth(1, 300)
@@ -420,7 +424,15 @@ class WebTiquConsole(QMainWindow):
             if t: t.blockSignals(True); t.setRowCount(0)
         
         for t in self.payload.tasks:
-            info = f"【{t.name}】 ({getattr(t, 'collect_method', '未知')})\n类型:{t.type} | 角色:{t.role} | 验法:{t.verify_mode}\n备注:{t.hint}"
+            # 【核心修复】：在表格信息中直接展示路径和选择器结果！
+            rp = t.raw_path or ""
+            fs = t.final_selector or ""
+            path_str = rp[:60] + "..." if len(rp) > 60 else (rp or "无")
+            sel_str = fs[:60] + "..." if len(fs) > 60 else (fs or "无")
+            info = f"【{t.name}】 ({getattr(t, 'collect_method', '未知')}) | 类型:{t.type} | 角色:{t.role} | 验法:{t.verify_mode}\n📍路径: {path_str}\n🎯选择器: {sel_str}"
+            if t.hint:
+                info += f"\n📝备注: {t.hint}"
+                
             if t.status == "pending" and getattr(self, "table_pending", None): self._add_row(self.table_pending, t, info)
             elif t.status == "problem" and getattr(self, "table_problem", None): self._add_row(self.table_problem, t, info)
             elif t.status == "verifying": self._add_row_verify(t, info)
@@ -549,8 +561,19 @@ class WebTiquConsole(QMainWindow):
             self.log_error(traceback.format_exc())
             QMessageBox.critical(self, "启动失败", f"无法启动 Chrome:\n{str(e)}")
 
-    def toggle_picker(self, v): self.worker.cmd_queue.put(("TOGGLE_PICK", v))
-    def toggle_freeze(self, v): self.worker.cmd_queue.put(("FREEZE_PAGE", v))
+    def toggle_picker(self, v): 
+        text = "🔴 拾取已开启 (去浏览器点击)" if v else "⚪ 拾取开关：关"
+        style = "background-color: #ffcdd2; border: 2px solid red;" if v else "background-color: #f5f5f5;"
+        self.btn_pick.setText(text)
+        self.btn_pick.setStyleSheet(f"padding: 15px; font-weight: bold; {style}")
+        self.worker.cmd_queue.put(("TOGGLE_PICK", v))
+
+    def toggle_freeze(self, v): 
+        text = "▶ 解除冻结" if v else "⏸ 冻结网页"
+        style = "background-color: #ffcc80;" if v else "background-color: #e0f7fa;"
+        self.btn_pause.setText(text)
+        self.btn_pause.setStyleSheet(f"padding: 15px; font-weight: bold; {style}")
+        self.worker.cmd_queue.put(("FREEZE_PAGE", v))
     
     def activate_pick_for_task(self, task_id):
         table, _ = self._get_active_table()
@@ -559,6 +582,7 @@ class WebTiquConsole(QMainWindow):
                 if table.item(i, 2).data(Qt.ItemDataRole.UserRole) == task_id:
                     table.selectRow(i)
                     break
+        self._locked_task_id = task_id  
         self.btn_pick.setChecked(True)
         self.update_status(f"🎯 已锁定目标，请在浏览器中点击对应元素...", "orange")
 
@@ -596,9 +620,23 @@ class WebTiquConsole(QMainWindow):
         table, stat = self._get_active_table()
         if not table: return 
 
-        current_row = table.currentRow()
-        if current_row >= 0:
-            target_id = table.item(current_row, 2).data(Qt.ItemDataRole.UserRole)
+        target_id = None
+        
+        if hasattr(self, '_locked_task_id') and self._locked_task_id:
+            target_id = self._locked_task_id
+        else:
+            current_row = table.currentRow()
+            if current_row >= 0:
+                target_id = table.item(current_row, 2).data(Qt.ItemDataRole.UserRole)
+            else:
+                checked_ids = []
+                for i in range(table.rowCount()):
+                    if table.item(i, 0).checkState() == Qt.CheckState.Checked:
+                        checked_ids.append(table.item(i, 2).data(Qt.ItemDataRole.UserRole))
+                if len(checked_ids) == 1:
+                    target_id = checked_ids[0]
+
+        if target_id:
             for t in self.payload.tasks:
                 if t.id == target_id:
                     t.raw_path, t.raw_html, t.checked = path, html, True
@@ -613,7 +651,9 @@ class WebTiquConsole(QMainWindow):
         self.db.save_payload(self.payload); self.refresh_lists()
         
         if self.btn_pick.isChecked():
-            self.btn_pick.setChecked(False)
+            self.btn_pick.setChecked(False) 
+            
+        self._locked_task_id = None 
 
     def import_json(self):
         text = QApplication.clipboard().text()
@@ -731,13 +771,26 @@ class WebTiquConsole(QMainWindow):
         self.preview_dialog.setWindowTitle(f"原始命中预览 - {task.name}")
         lay = QVBoxLayout(self.preview_dialog)
         edit = QTextEdit(task.raw_html); edit.setReadOnly(True); lay.addWidget(edit)
-        btn_up = QPushButton("↑ 向上爬一层"); btn_up.clicked.connect(lambda: self.crawl_up(task)); lay.addWidget(btn_up)
+        
+        # 【新增】：双向漫游的上下层钻取
+        btn_lay = QHBoxLayout()
+        btn_up = QPushButton("↑ 向上爬一层 (父节点)"); btn_up.clicked.connect(lambda: self.crawl_up(task)); btn_lay.addWidget(btn_up)
+        btn_down = QPushButton("↓ 向下钻一层 (首个子节点)"); btn_down.clicked.connect(lambda: self.crawl_down(task)); btn_lay.addWidget(btn_down)
+        lay.addLayout(btn_lay)
+        
         self.preview_dialog.exec()
 
     def crawl_up(self, task):
         task.raw_path += "/.."
         js = f"document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue.outerHTML"
-        self.worker.cmd_queue.put(("CRAWL_UP", js))
+        self.worker.cmd_queue.put(("CRAWL_NODE", js))
+        self._current_preview_task = task
+
+    # 【新增功能】：向下钻一层（获取 firstElementChild）
+    def crawl_down(self, task):
+        task.raw_path += "/*[1]"
+        js = f"document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue.outerHTML"
+        self.worker.cmd_queue.put(("CRAWL_NODE", js))
         self._current_preview_task = task
 
     def on_parent_crawled(self, html):
