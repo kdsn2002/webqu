@@ -461,21 +461,22 @@ class WebTiquConsole(QMainWindow):
     def init_verify_tab(self):
         lay = QVBoxLayout(self.tab_verify)
         
-        # 新增 AI 提炼控制区
         ai_lay = QHBoxLayout()
-        btn_ai = QPushButton("🤖 1. 呼叫 DeepSeek 提炼选中控件")
+        btn_ai = QPushButton("🤖 1. 呼叫 DeepSeek 提炼勾选控件")
         btn_ai.setStyleSheet("background-color: #e1bee7; font-weight: bold; padding: 10px; font-size: 14px;")
         btn_ai.clicked.connect(self.call_verify_ai)
         ai_lay.addWidget(btn_ai)
         lay.addLayout(ai_lay)
         
-        self.table_verify = QTableWidget(0, 5)
-        self.table_verify.setHorizontalHeaderLabels(["态", "节点信息", "🧪 2. 透明测试", "✅ 通过", "❌ 问题"])
+        self.table_verify = QTableWidget(0, 6) # 增加一列用于放置勾选框
+        self.table_verify.setHorizontalHeaderLabels(["☑", "态", "节点信息", "🧪 2. 透明测试", "✅ 通过", "❌ 问题"])
         self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_verify.setColumnWidth(0, 30)
-        self.table_verify.setColumnWidth(1, 450)
+        self.table_verify.setColumnWidth(1, 30)
+        self.table_verify.setColumnWidth(2, 420)
         self.table_verify.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_verify.verticalHeader().setVisible(False)
+        self.table_verify.itemChanged.connect(lambda item: self.on_table_item_changed(item, self.table_verify))
         lay.addWidget(self.table_verify)
 
     def init_result_tab(self):
@@ -515,9 +516,10 @@ class WebTiquConsole(QMainWindow):
         
         for t in tables:
             if t: t.blockSignals(True); t.setRowCount(0)
+            
+        c_pending = c_verifying = c_problem = c_passed = c_batch = 0
         
         for t in self.payload.tasks:
-            # 【核心修复】：在表格信息中直接展示路径和选择器结果！
             rp = t.raw_path or ""
             fs = t.final_selector or ""
             path_str = rp[:60] + "..." if len(rp) > 60 else (rp or "无")
@@ -526,14 +528,31 @@ class WebTiquConsole(QMainWindow):
             if t.hint:
                 info += f"\n📝备注: {t.hint}"
                 
-            if t.status == "pending" and getattr(self, "table_pending", None): self._add_row(self.table_pending, t, info)
-            elif t.status == "problem" and getattr(self, "table_problem", None): self._add_row(self.table_problem, t, info)
-            elif t.status == "verifying": self._add_row_verify(t, info)
-            elif t.status == "passed": self._add_row_passed(t)
-            elif t.status == "pending_batch" and getattr(self, "table_pending_batch", None): self._add_row(self.table_pending_batch, t, info)
+            if t.status == "pending":
+                c_pending += 1
+                if getattr(self, "table_pending", None): self._add_row(self.table_pending, t, info)
+            elif t.status == "problem":
+                c_problem += 1
+                if getattr(self, "table_problem", None): self._add_row(self.table_problem, t, info)
+            elif t.status == "verifying":
+                c_verifying += 1
+                self._add_row_verify(t, info)
+            elif t.status == "passed":
+                c_passed += 1
+                self._add_row_passed(t)
+            elif t.status == "pending_batch":
+                c_batch += 1
+                if getattr(self, "table_pending_batch", None): self._add_row(self.table_pending_batch, t, info)
 
         for t in tables:
             if t: t.resizeRowsToContents(); t.blockSignals(False)
+            
+        # 动态更新顶部 Tab 标题，带上数字角标
+        self.tabs.setTabText(0, f"📥 单个采集 ({c_pending})")
+        self.tabs.setTabText(1, f"🔬 控件验收 ({c_verifying})")
+        self.tabs.setTabText(2, f"🏥 问题控件 ({c_problem})")
+        self.tabs.setTabText(3, f"🏆 采集结果 ({c_passed})")
+        self.tabs.setTabText(4, f"📦 批量采集 ({c_batch})")
 
     def _add_row(self, table, t, info):
         r = table.rowCount(); table.insertRow(r)
@@ -554,15 +573,20 @@ class WebTiquConsole(QMainWindow):
 
     def _add_row_verify(self, t, info):
         r = self.table_verify.rowCount(); self.table_verify.insertRow(r)
+        
+        chk = QTableWidgetItem(); chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        chk.setCheckState(Qt.CheckState.Checked if t.checked else Qt.CheckState.Unchecked)
+        self.table_verify.setItem(r, 0, chk)
+        
         st_item = QTableWidgetItem("🔍"); st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.table_verify.setItem(r, 0, st_item)
+        self.table_verify.setItem(r, 1, st_item)
         
-        self.table_verify.setItem(r, 1, QTableWidgetItem(info))
-        self.table_verify.item(r, 1).setData(Qt.ItemDataRole.UserRole, t.id)
+        self.table_verify.setItem(r, 2, QTableWidgetItem(info))
+        self.table_verify.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
         
-        btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda chk, tid=t.id: self.test_captured_node(tid)); self.table_verify.setCellWidget(r, 2, btn_t)
-        btn_p = QPushButton("✅"); btn_p.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "passed")); self.table_verify.setCellWidget(r, 3, btn_p)
-        btn_f = QPushButton("❌"); btn_f.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "problem")); self.table_verify.setCellWidget(r, 4, btn_f)
+        btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda chk, tid=t.id: self.test_captured_node(tid)); self.table_verify.setCellWidget(r, 3, btn_t)
+        btn_p = QPushButton("✅"); btn_p.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "passed")); self.table_verify.setCellWidget(r, 4, btn_p)
+        btn_f = QPushButton("❌"); btn_f.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "problem")); self.table_verify.setCellWidget(r, 5, btn_f)
 
     def _add_row_passed(self, t):
         r = self.table_passed.rowCount(); self.table_passed.insertRow(r)
@@ -620,10 +644,15 @@ class WebTiquConsole(QMainWindow):
         self.api_thread.start()
 
     def call_verify_ai(self):
-        current_row = self.table_verify.currentRow()
-        if current_row < 0: return QMessageBox.warning(self, "未选中", "请先在下方列表中选中一个要提炼的控件！")
+        checked_ids = []
+        for i in range(self.table_verify.rowCount()):
+            if self.table_verify.item(i, 0).checkState() == Qt.CheckState.Checked:
+                checked_ids.append(self.table_verify.item(i, 2).data(Qt.ItemDataRole.UserRole))
+                
+        if not checked_ids: return QMessageBox.warning(self, "未勾选", "请先在下方列表中勾选 ☑ 要提炼的控件！")
         
-        task_id = self.table_verify.item(current_row, 1).data(Qt.ItemDataRole.UserRole)
+        # 仅针对第一个勾选的控件发起提炼
+        task_id = checked_ids[0]
         task = next((t for t in self.payload.tasks if t.id == task_id), None)
         if not task: return
         
@@ -655,11 +684,39 @@ class WebTiquConsole(QMainWindow):
 7. evidence 用一句简短理由。
 8. 返回内容必须能直接进入本地验收模块。"""
 
+        payload_str = json.dumps(input_json, indent=2, ensure_ascii=False)
+        
+        dlg = QDialog(self)
+        dlg.setWindowTitle("📡 DeepSeek 请求载荷透明预览")
+        dlg.resize(650, 500)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的 JSON 结构，请确认：</b>"))
+        
+        edit = QTextEdit()
+        edit.setPlainText(payload_str)
+        edit.setStyleSheet("font-family: Consolas; background: #f5f5f5;")
+        lay.addWidget(edit)
+        
+        btn_lay = QHBoxLayout()
+        btn_copy = QPushButton("📋 一键复制载荷")
+        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(edit.toPlainText()))
+        
+        btn_send = QPushButton("🚀 确认无误，发送提炼请求")
+        btn_send.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 8px;")
+        btn_send.clicked.connect(dlg.accept)
+        
+        btn_lay.addWidget(btn_copy)
+        btn_lay.addWidget(btn_send)
+        lay.addLayout(btn_lay)
+        
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return 
+
         settings = self.db.load_api_settings()
         if not settings.get("api_key"): return QMessageBox.warning(self, "无 API Key", "请先配置 API！")
 
         self.update_status(f"🤖 正在呼叫 DeepSeek 提炼 [{task.name}]...", "purple")
-        self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_prompt, json.dumps(input_json))
+        self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_prompt, payload_str)
         self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, task_id))
         self.api_thread_verify.start()
 
