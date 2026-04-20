@@ -434,7 +434,7 @@ class WebTiquConsole(QMainWindow):
         btn_add = QPushButton("➕ 手动新增"); btn_add.clicked.connect(self.add_manual_task)
         btn_del = QPushButton("🗑️ 删选中"); btn_del.clicked.connect(self.batch_delete_tasks)
         
-        table = QTableWidget(0, 6) # 恢复为6列，去掉了🎯
+        table = QTableWidget(0, 6) # 去掉了🎯列，恢复为 6 列
         btn_deselect = QPushButton("⨂ 取消高亮行 (进入新增模式)")
         btn_deselect.clicked.connect(lambda: table.clearSelection())
         
@@ -692,6 +692,7 @@ class WebTiquConsole(QMainWindow):
 
         target_id = None
         
+        # 移除锁定逻辑，优先覆盖高亮行，其次覆盖第一个勾选行
         current_row = table.currentRow()
         if current_row >= 0:
             target_id = table.item(current_row, 2).data(Qt.ItemDataRole.UserRole)
@@ -718,7 +719,8 @@ class WebTiquConsole(QMainWindow):
         self.db.save_payload(self.payload); self.refresh_lists()
         
         if self.btn_pick.isChecked():
-            self.btn_pick.setChecked(False) 
+            self.btn_pick.setChecked(False)
+            self.toggle_picker(False)
 
     def import_json(self):
         text = QApplication.clipboard().text()
@@ -835,7 +837,18 @@ class WebTiquConsole(QMainWindow):
         self.preview_dialog = QDialog(self)
         self.preview_dialog.setWindowTitle(f"原始命中预览 - {task.name}")
         lay = QVBoxLayout(self.preview_dialog)
-        edit = QTextEdit(task.raw_html); edit.setReadOnly(True); lay.addWidget(edit)
+        
+        # 【核心修复】：使用 setPlainText 强制显示纯文本源码，防止 HTML 被渲染成按钮
+        edit = QTextEdit()
+        edit.setPlainText(task.raw_html)
+        edit.setReadOnly(True)
+        lay.addWidget(edit)
+        
+        # 【新增功能】：一键复制原始代码按钮
+        btn_copy = QPushButton("📋 一键复制原始 HTML 代码")
+        btn_copy.setStyleSheet("background-color: #e3f2fd; font-weight: bold; padding: 8px;")
+        btn_copy.clicked.connect(lambda: [QApplication.clipboard().setText(edit.toPlainText()), self.update_status("✅ 原始代码已复制到剪贴板", "green")])
+        lay.addWidget(btn_copy)
         
         # 【新增】：双向漫游的上下层钻取
         btn_lay = QHBoxLayout()
