@@ -17,7 +17,7 @@ from PyQt6.QtGui import QColor, QBrush, QFont
 from db_manager import TaskDBManager, TaskPayload, Task, PageMaterial, ExportMeta
 
 # =================================================================
-# API 历史记录查看器 (恢复)
+# API 历史记录查看器
 # =================================================================
 class HistoryDialog(QDialog):
     def __init__(self, db_manager, parent=None):
@@ -53,7 +53,7 @@ class HistoryDialog(QDialog):
         if idx >= 0: self.text_edit.setPlainText(self.history_data[idx]['result'])
 
 # =================================================================
-# 后台工作者 1：网络 API (服务于【采集结果】页)
+# 后台工作者 1：网络 API
 # =================================================================
 class ApiWorker(QThread):
     finished = pyqtSignal(bool, str, str) 
@@ -93,7 +93,7 @@ class ApiWorker(QThread):
 class PlaywrightWorker(QThread):
     status_updated = pyqtSignal(str, str); element_captured = pyqtSignal(str, str)
     parent_crawled = pyqtSignal(str); test_result = pyqtSignal(bool, str)
-    page_connected = pyqtSignal(str) # 【新增信号】：专门用于回传绑定的页面信息
+    page_connected = pyqtSignal(str)
 
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
@@ -107,7 +107,6 @@ class PlaywrightWorker(QThread):
                     page = browser.contexts[0].pages[0]
                     self.status_updated.emit(f"✅ 已接管: {page.title()[:15]}...", "green")
                     
-                    # 【核心修改】：触发绑定页面的详情
                     self.page_connected.emit(f"【{page.title()[:20]}】{page.url[:40]}...")
 
                     def handle_console(msg):
@@ -135,7 +134,7 @@ class PlaywrightWorker(QThread):
                                 except Exception:
                                     self.status_updated.emit("抓取父节点失败", "red")
                         except queue.Empty: page.wait_for_timeout(50)
-                except Exception as e: self.status_updated.emit(f"❌ 端口未开启", "red")
+                except Exception as e: self.status_updated.emit(f"❌ 端口未开启或浏览器未启动", "red")
         except Exception as e: self.status_updated.emit(f"Playwright 崩溃: {str(e)}", "red")
 
     def stop(self):
@@ -143,7 +142,7 @@ class PlaywrightWorker(QThread):
         self.wait()
 
 # =================================================================
-# 主控制台 GUI (五车间版)
+# 主控制台 GUI
 # =================================================================
 class WebTiquConsole(QMainWindow):
     def __init__(self):
@@ -157,19 +156,23 @@ class WebTiquConsole(QMainWindow):
         self.init_ui(); self.refresh_lists(); self.start_worker()
 
     def start_worker(self):
+        self.update_status("正在连接 9222 端口...", "orange")
+        # 确保干净地断开旧连接
+        if hasattr(self, 'worker') and self.worker.isRunning():
+            self.worker.stop()
+            
         self.worker = PlaywrightWorker()
         self.worker.status_updated.connect(self.update_status)
         self.worker.element_captured.connect(self.on_captured)
         self.worker.parent_crawled.connect(self.on_parent_crawled)
         self.worker.test_result.connect(self.on_test_result)
-        self.worker.page_connected.connect(self.update_page_info) # 【新增绑定】：连接新信号
+        self.worker.page_connected.connect(self.update_page_info)
         self.worker.start()
 
     def update_status(self, text, color):
         self.status_label.setText(text)
         self.status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
 
-    # 【新增功能函数】：更新右下角页面信息
     def update_page_info(self, info_str):
         self.page_info_label.setText(f"🔗 页面: {info_str}")
         self.page_info_label.setStyleSheet("color: #1565c0; font-weight: bold;")
@@ -185,12 +188,14 @@ class WebTiquConsole(QMainWindow):
         container = QWidget(); self.setCentralWidget(container)
         main_layout = QVBoxLayout(container)
 
-        # 顶部工具栏
+        # 顶部工具栏 (恢复了重连按钮)
         top_lay = QHBoxLayout()
         self.btn_chrome = QPushButton("🚀 启动 Chrome"); self.btn_chrome.clicked.connect(self.launch_chrome)
+        self.btn_conn = QPushButton("🔄 重连浏览器"); self.btn_conn.clicked.connect(self.start_worker)
         self.btn_history = QPushButton("🗄️ API 历史"); self.btn_history.clicked.connect(self.open_history)
         self.btn_api = QPushButton("⚙️ API 配置"); self.btn_api.clicked.connect(self.open_api_settings)
-        top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
+        top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_conn)
+        top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
         main_layout.addLayout(top_lay)
 
         # 项目信息区
@@ -219,7 +224,7 @@ class WebTiquConsole(QMainWindow):
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
         pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
-        # 【核心修改】：底部状态栏分为左右两端
+        # 底部状态栏分为左右两端
         status_bar_lay = QHBoxLayout()
         self.status_label = QLabel("流水线准备就绪...")
         self.page_info_label = QLabel("🔗 页面: 未连接")
@@ -229,7 +234,6 @@ class WebTiquConsole(QMainWindow):
         status_bar_lay.addWidget(self.page_info_label)
         main_layout.addLayout(status_bar_lay)
 
-    # ---------------- 动态构建标签页 ----------------
     def init_collect_tab(self, parent, status_filter):
         lay = QVBoxLayout(parent)
         tool_lay = QHBoxLayout()
@@ -291,7 +295,6 @@ class WebTiquConsole(QMainWindow):
         btn_ai.clicked.connect(self.call_final_ai)
         lay.addWidget(btn_ai)
 
-    # ---------------- 业务流转逻辑 ----------------
     def switch_project(self):
         name, ok = QInputDialog.getText(self, "切换/新建项目", "输入你想切换或新建的项目名称:", text=self.payload.site_key)
         if ok and name.strip():
@@ -381,7 +384,6 @@ class WebTiquConsole(QMainWindow):
         self.db.save_payload(self.payload); self.refresh_lists()
         self.tabs.setCurrentIndex(1)
 
-    # ---------------- AI 最终生成 ----------------
     def call_final_ai(self):
         checked_ids = []
         for i in range(self.table_passed.rowCount()):
@@ -413,9 +415,23 @@ class WebTiquConsole(QMainWindow):
             self.update_status("❌ AI 请求失败", "red")
             QMessageBox.critical(self, "AI 失败", msg)
 
-    # ---------------- 所有辅助功能大全 (一刀不剪) ----------------
+    # ---------------- 完整恢复的辅助功能修复区 ----------------
     def launch_chrome(self): 
-        subprocess.Popen([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--remote-debugging-port=9222", "--user-data-dir=C:\\selenum\\AutomationProfile"])
+        paths = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            os.path.expanduser(r"~\AppData\Local\Google\Chrome\Application\chrome.exe")
+        ]
+        chrome_path = next((p for p in paths if os.path.exists(p)), None)
+        if not chrome_path:
+            QMessageBox.warning(self, "找不到 Chrome", "系统未在默认路径找到 Chrome，请手动在终端启动，命令：\nchrome.exe --remote-debugging-port=9222")
+            return
+        user_data_dir = r"C:\selenum\AutomationProfile"
+        try:
+            subprocess.Popen([chrome_path, "--remote-debugging-port=9222", f"--user-data-dir={user_data_dir}"])
+            self.update_status("🚀 Chrome 已唤醒！请点击【🔄 重连浏览器】", "green")
+        except Exception as e:
+            QMessageBox.critical(self, "启动失败", f"无法启动 Chrome:\n{str(e)}")
 
     def toggle_picker(self, v): self.worker.cmd_queue.put(("TOGGLE_PICK", v))
     def toggle_freeze(self, v): self.worker.cmd_queue.put(("FREEZE_PAGE", v))
@@ -446,7 +462,7 @@ class WebTiquConsole(QMainWindow):
             for t in self.payload.tasks:
                 if t.id == target_id:
                     t.raw_path, t.raw_html, t.checked = path, html, True
-                    t.collect_method = "拾取"
+                    t.collect_method = "拾取" 
                     self.update_status(f"✅ 节点 '{t.name}' 已覆盖更新", "green")
                     break
         else:
