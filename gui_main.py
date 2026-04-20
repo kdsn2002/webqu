@@ -651,46 +651,63 @@ class WebTiquConsole(QMainWindow):
                 
         if not checked_ids: return QMessageBox.warning(self, "未勾选", "请先在下方列表中勾选 ☑ 要提炼的控件！")
         
-        # 仅针对第一个勾选的控件发起提炼
-        task_id = checked_ids[0]
-        task = next((t for t in self.payload.tasks if t.id == task_id), None)
-        if not task: return
+        # 【核心重构】：支持批量提炼！将所有勾选的任务组装成数组
+        tasks_to_process = [t for t in self.payload.tasks if t.id in checked_ids]
         
-        op_map = {"可输入": "input", "可点击": "click", "点击后状态变化": "click"}
-        expected_op = op_map.get(task.verify_mode, "read")
+        payload_list = []
+        for task in tasks_to_process:
+            op_map = {"可输入": "input", "可点击": "click", "点击后状态变化": "click", "读文本": "read"}
+            expected_op = op_map.get(task.verify_mode, "read")
+            
+            # 【核心重构】：采用容忍粗抓的超简版载荷格式
+            payload_list.append({
+                "task_id": task.id,
+                "role_name": task.role,
+                "expected_op": expected_op,
+                "raw_evidence": {
+                    "visible_text": [task.name] if task.name != "新控件" else [],
+                    "dom_snippets": [task.raw_html[:2500]], # 容忍大块脏 DOM，截断放宽到 2500 字符
+                    "candidate_selectors": [task.raw_path] if task.raw_path else []
+                }
+            })
         
-        input_json = {
-            "role_name": task.role,
-            "expected_op": expected_op,
-            "raw_evidence": {
-                "visible_text": [task.name],
-                "dom_snippets": [task.raw_html[:1500]],
-                "aria_hints": [],
-                "placeholder_hints": [],
-                "candidate_selectors": [task.raw_path],
-                "screenshot_note": task.hint or ""
-            }
-        }
-        
-        system_prompt = """你现在是控件钥匙生成器，不负责动作执行，不负责归属，不负责写测试脚本。
-你的任务：根据我提供的 role_name、expected_op 和 raw_evidence，返回一个可供本地 GUI 验收的控件候选。
-要求：
-1. 只返回 JSON，不要解释，不要 markdown。
-2. 必须原样回传 role_name 和 expected_op。
-3. selector_type 只能是 css 或 xpath。
-4. normalized_selector 给主选择器。
-5. fallback_selectors 给备选选择器数组，没有就返回空数组。
-6. confidence 用 0 到 1 的小数。
-7. evidence 用一句简短理由。
-8. 返回内容必须能直接进入本地验收模块。"""
+        # 终极批量处理系统提示词
+        system_prompt = """你现在是控件钥匙生成器，专门从粗糙、脏乱的 DOM 生肉中提炼出精准的控件定位器。
+你将收到一个包含多个控件对象的 JSON 数组。
+你的任务：
+遍历数组中的每一个对象，根据其 role_name、expected_op 和粗糙的 raw_evidence，提炼出可供程序自动化验收的唯一控件候选。
 
-        payload_str = json.dumps(input_json, indent=2, ensure_ascii=False)
+要求：
+1. 必须返回一个 JSON 数组，数组元素与输入数组一一对应。
+2. 只返回 JSON，绝对不要输出 markdown 标记（如 ```json），不要做任何口语解释。
+3. 必须原样回传 task_id、role_name 和 expected_op。
+4. selector_type 只能是 css 或 xpath，优先提供最稳定、最不易随时间变动的选择器。
+5. normalized_selector 给出最终确定的主选择器。
+6. fallback_selectors 给出 1-2 个备选选择器数组，没有就返回空数组。
+7. confidence 用 0 到 1 的小数表示你对该选择器稳定性的信心。
+8. evidence 用一句话简短说明你为何选择这个定位器（例如：“利用了 data-testid 属性”或“根据特定的 class 组合”）。
+
+返回结构示例：
+[
+  {
+    "task_id": "原样回传的ID",
+    "role_name": "原样回传的角色名",
+    "expected_op": "click",
+    "selector_type": "css",
+    "normalized_selector": "button[data-testid='send']",
+    "fallback_selectors": ["button[aria-label='Send']"],
+    "confidence": 0.95,
+    "evidence": "使用了稳定的 data-testid 属性"
+  }
+]"""
+
+        payload_str = json.dumps(payload_list, indent=2, ensure_ascii=False)
         
         dlg = QDialog(self)
-        dlg.setWindowTitle("📡 DeepSeek 请求载荷透明预览")
-        dlg.resize(650, 500)
+        dlg.setWindowTitle(f"📡 批量提炼预览 (即将发送 {len(tasks_to_process)} 个控件证据)")
+        dlg.resize(750, 550)
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的 JSON 结构，请确认：</b>"))
+        lay.addWidget(QLabel("<b>👇 即将发给 DeepSeek 啃的“生肉”矩阵，大块 DOM 已打包，请确认：</b>"))
         
         edit = QTextEdit()
         edit.setPlainText(payload_str)
@@ -701,8 +718,8 @@ class WebTiquConsole(QMainWindow):
         btn_copy = QPushButton("📋 一键复制载荷")
         btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(edit.toPlainText()))
         
-        btn_send = QPushButton("🚀 确认无误，发送提炼请求")
-        btn_send.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 8px;")
+        btn_send = QPushButton("🚀 确认无误，发送批量提炼请求")
+        btn_send.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 10px;")
         btn_send.clicked.connect(dlg.accept)
         
         btn_lay.addWidget(btn_copy)
@@ -715,9 +732,11 @@ class WebTiquConsole(QMainWindow):
         settings = self.db.load_api_settings()
         if not settings.get("api_key"): return QMessageBox.warning(self, "无 API Key", "请先配置 API！")
 
-        self.update_status(f"🤖 正在呼叫 DeepSeek 提炼 [{task.name}]...", "purple")
+        self.update_status(f"🤖 正在呼叫 DeepSeek 批量提炼 {len(tasks_to_process)} 个控件...", "purple")
+        
+        # 为了兼容批量回调，这里传入一个特殊的标识
         self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_prompt, payload_str)
-        self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, task_id))
+        self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, "BATCH_PROCESS"))
         self.api_thread_verify.start()
 
     def on_verify_ai_final(self, success, msg, content, task_id):
