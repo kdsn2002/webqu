@@ -96,7 +96,7 @@ class PlaywrightWorker(QThread):
     parent_crawled = pyqtSignal(str); test_result = pyqtSignal(bool, str)
     page_connected = pyqtSignal(str) 
     pages_listed = pyqtSignal(list) 
-    error_logged = pyqtSignal(str) # 【新增信号】：回传完整报错追踪信息
+    error_logged = pyqtSignal(str) 
 
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
@@ -117,15 +117,15 @@ class PlaywrightWorker(QThread):
                         time.sleep(1) 
                 
                 if not browser:
-                    self.status_updated.emit("❌ 端口未开启或浏览器慢 (点击看日志)", "red")
-                    self.error_logged.emit("Playwright 连接 CDP (http://localhost:9222) 失败。\n可能原因：\n1. Chrome 尚未完全启动。\n2. 后台存在旧的残留僵尸 Chrome 进程占用了 9222 端口，请打开任务管理器强制结束所有 chrome.exe 后重试。")
+                    self.status_updated.emit("❌ 端口未开启或无可用浏览器 (点击看日志)", "red")
+                    self.error_logged.emit("Playwright 连接 CDP (http://localhost:9222) 失败。\n如果 Edge 占用了 9222 端口，而你又关闭了它，端口可能处于僵尸状态。建议任务管理器强制杀掉残留浏览器进程。")
                     return
 
                 try:
                     all_initial_pages = []
                     for ctx in browser.contexts:
                         for pg in ctx.pages:
-                            if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://'):
+                            if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://') and not pg.url.startswith('edge://'):
                                 all_initial_pages.append(pg)
                         
                     if not all_initial_pages:
@@ -153,7 +153,7 @@ class PlaywrightWorker(QThread):
                                 self.available_pages = []
                                 for ctx in browser.contexts:
                                     for pg in ctx.pages:
-                                        if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://'):
+                                        if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://') and not pg.url.startswith('edge://'):
                                             self.available_pages.append(pg)
                                             
                                 titles = [f"[{i}] {pg.title()[:20]}... - {pg.url[:40]}" for i, pg in enumerate(self.available_pages)]
@@ -187,7 +187,12 @@ class PlaywrightWorker(QThread):
                                 except Exception:
                                     self.status_updated.emit("抓取父节点失败 (点击查看)", "red")
                                     self.error_logged.emit(traceback.format_exc())
-                        except queue.Empty: page.wait_for_timeout(50)
+                        except queue.Empty:
+                            # 【核心修复】：增加 self.page 和 closed 判断，杜绝 NameError 报错导致通讯异常
+                            if self.page and not self.page.is_closed():
+                                self.page.wait_for_timeout(50)
+                            else:
+                                time.sleep(0.05)
                 except Exception as e: 
                     self.status_updated.emit(f"❌ 通讯异常 (点击查看日志)", "red")
                     self.error_logged.emit(traceback.format_exc())
@@ -211,7 +216,7 @@ class WebTiquConsole(QMainWindow):
         self.payload = self.db.load_payload(self.db.get_last_active_site())
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
         self.preview_dialog = None
-        self.last_error_log = "" # 保存最后一次的后台报错信息
+        self.last_error_log = "" 
         
         self.init_ui(); self.refresh_lists()
         self.launch_chrome()
@@ -229,14 +234,12 @@ class WebTiquConsole(QMainWindow):
         self.worker.test_result.connect(self.on_test_result)
         self.worker.page_connected.connect(self.update_page_info)
         self.worker.pages_listed.connect(self.on_pages_listed) 
-        self.worker.error_logged.connect(self.log_error) # 绑定错误拦截信号
+        self.worker.error_logged.connect(self.log_error) 
         self.worker.start()
 
-    # 【新增函数 1】：记录错误
     def log_error(self, err_str):
         self.last_error_log = err_str
 
-    # 【新增函数 2】：弹出错误日志窗口
     def show_error_log(self):
         if self.last_error_log:
             dlg = QDialog(self)
@@ -255,7 +258,6 @@ class WebTiquConsole(QMainWindow):
             QMessageBox.information(self, "日志", "后台运行正常，当前没有任何异常错误日志。")
 
     def update_status(self, text, color):
-        # 将左下角改造成点击显示日志
         self.status_btn.setText(text)
         self.status_btn.setStyleSheet(f"color: {color}; font-weight: bold; border: none; text-align: left; padding: 0px;")
 
@@ -313,7 +315,6 @@ class WebTiquConsole(QMainWindow):
         
         status_bar_lay = QHBoxLayout()
         
-        # 【核心修改】：状态文本变成可点击的按钮，方便查看报错堆栈
         self.status_btn = QPushButton("流水线准备就绪...")
         self.status_btn.setStyleSheet("border: none; text-align: left; padding: 0px;")
         self.status_btn.setFlat(True)
