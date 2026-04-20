@@ -724,7 +724,7 @@ class WebTiquConsole(QMainWindow):
         try:
             resp = requests.post(url.strip().rstrip('/') + '/chat/completions', headers={"Authorization": f"Bearer {key.strip()}"}, json={"model": model.strip(), "messages": [{"role": "user", "content": "你好，请回复OK"}]}, timeout=10)
             if resp.status_code == 200: QMessageBox.information(self, "成功", "通讯正常！")
-            else: QMessageBox.critical(self, "失败", f"状态码: {resp.status_code}")
+            else: QMessageBox.critical(self, "失败", f"状态码: {resp.status_code}")https://github.com/kdsn2002/webqu/tree/2026-4-20--10-50-56
         except Exception as e: QMessageBox.critical(self, "异常", str(e))
         
     def open_history(self): HistoryDialog(self.db, self).exec()
