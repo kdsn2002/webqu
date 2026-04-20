@@ -139,7 +139,12 @@ class PlaywrightWorker(QThread):
                     def handle_console(msg):
                         t = msg.text
                         if t.startswith("WEBTiqu_DATA|"):
-                            parts = t.split("|", 2); self.element_captured.emit(parts[1], parts[2])
+                            if msg.page:
+                                self.page = msg.page
+                                try: self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
+                                except: pass
+                            parts = t.split("|", 2)
+                            self.element_captured.emit(parts[1], parts[2])
                         elif t.startswith("TEST_SUCCESS|"): self.test_result.emit(True, f"找到 {t.split('|')[1]} 个元素")
                         elif t.startswith("TEST_FAIL|"): self.test_result.emit(False, t.split('|')[1])
 
@@ -176,10 +181,84 @@ class PlaywrightWorker(QThread):
                             elif act == "TEST_SELECTOR":
                                 sel = cmd[1].replace("'", "\\'")
                                 self.page.evaluate(f"document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); console.log('TEST_SUCCESS|'+els.length)}}")
+                            
                             elif act == "TOGGLE_PICK":
-                                self.page.evaluate(f"window.__webtiqu_picking = {str(cmd[1]).lower()}; if(!window.__injected){{ window.__injected=true; document.addEventListener('click', e=>{{ if(window.__webtiqu_picking){{ e.preventDefault(); console.log('WEBTiqu_DATA|'+e.target.tagName+'|'+e.target.outerHTML); }} }}, true); }}")
+                                is_active = "true" if cmd[1] else "false"
+                                # 恢复最暴力直观的原生样式注入，杜绝穿透问题
+                                js_code = f"""
+                                window.__webtiqu_picking = {is_active};
+                                if (!window.__webtiqu_injected) {{
+                                    window.__webtiqu_injected = true;
+                                    
+                                    document.addEventListener('mouseover', (e) => {{
+                                        if(window.__webtiqu_picking && e.target && e.target.style) {{
+                                            e.target.setAttribute('data-old-outline', e.target.style.outline || '');
+                                            e.target.style.outline = '2px solid red';
+                                            e.target.style.backgroundColor = 'rgba(255, 0, 0, 0.1)';
+                                            e.target.style.cursor = 'crosshair';
+                                        }}
+                                    }}, true);
+
+                                    document.addEventListener('mouseout', (e) => {{
+                                        if(window.__webtiqu_picking && e.target && e.target.style) {{
+                                            e.target.style.outline = e.target.getAttribute('data-old-outline') || '';
+                                            e.target.style.backgroundColor = '';
+                                            e.target.style.cursor = '';
+                                        }}
+                                    }}, true);
+
+                                    document.addEventListener('click', (e) => {{
+                                        if(!window.__webtiqu_picking) return;
+                                        e.preventDefault(); 
+                                        e.stopPropagation();
+                                        e.stopImmediatePropagation();
+                                        
+                                        if(e.target && e.target.style) {{
+                                            e.target.style.outline = e.target.getAttribute('data-old-outline') || '';
+                                            e.target.style.backgroundColor = '';
+                                            e.target.style.cursor = '';
+                                        }}
+                                        
+                                        try {{
+                                            let el = e.target;
+                                            let html = el.outerHTML || "";
+                                            if(html.length > 3000) html = html.substring(0, 3000) + "...(截断)";
+                                            
+                                            let path = el.tagName.toLowerCase();
+                                            if (el.id) {{
+                                                path = '//*[@id="' + el.id + '"]';
+                                            }} else {{
+                                                let parts = [];
+                                                let curr = el;
+                                                while (curr && curr.nodeType === 1) {{
+                                                    let sibling = curr, count = 1;
+                                                    while (sibling = sibling.previousElementSibling) {{ 
+                                                        if (sibling.nodeType === 1 && sibling.nodeName === curr.nodeName) count++; 
+                                                    }}
+                                                    parts.unshift(curr.nodeName.toLowerCase() + '[' + count + ']'); 
+                                                    curr = curr.parentNode;
+                                                }}
+                                                if(parts.length > 0) path = '/' + parts.join('/');
+                                            }}
+                                            console.log("WEBTiqu_DATA|" + path + "|" + html);
+                                        }} catch(err) {{
+                                            console.log("WEBTiqu_DATA|ERROR|" + err.message);
+                                        }}
+                                    }}, true);
+                                }}
+                                """
+                                for ctx in browser.contexts:
+                                    for pg in ctx.pages:
+                                        try: pg.evaluate(js_code)
+                                        except: pass
+                                        
                             elif act == "FREEZE_PAGE":
-                                self.page.evaluate("if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()")
+                                js_freeze = "if(!document.getElementById('f')){{let s=document.createElement('style');s.id='f';s.innerHTML='* {{animation-play-state:paused!important}}';document.head.appendChild(s)}}" if cmd[1] else "document.getElementById('f')?.remove()"
+                                for ctx in browser.contexts:
+                                    for pg in ctx.pages:
+                                        try: pg.evaluate(js_freeze)
+                                        except: pass
+                                        
                             elif act in ["CRAWL_UP", "CRAWL_NODE"]:
                                 try:
                                     html = self.page.evaluate(cmd[1])
@@ -188,9 +267,12 @@ class PlaywrightWorker(QThread):
                                     self.status_updated.emit("抓取层级节点失败 (点击查看)", "red")
                                     self.error_logged.emit(traceback.format_exc())
                         except queue.Empty:
-                            if self.page and not self.page.is_closed():
-                                self.page.wait_for_timeout(50)
-                            else:
+                            try:
+                                if self.page and not self.page.is_closed():
+                                    self.page.wait_for_timeout(50)
+                                else:
+                                    time.sleep(0.05)
+                            except:
                                 time.sleep(0.05)
                 except Exception as e: 
                     self.status_updated.emit(f"❌ 通讯异常 (点击查看日志)", "red")
@@ -352,17 +434,17 @@ class WebTiquConsole(QMainWindow):
         btn_add = QPushButton("➕ 手动新增"); btn_add.clicked.connect(self.add_manual_task)
         btn_del = QPushButton("🗑️ 删选中"); btn_del.clicked.connect(self.batch_delete_tasks)
         
-        table = QTableWidget(0, 7)
+        table = QTableWidget(0, 6) # 恢复为6列，去掉了🎯
         btn_deselect = QPushButton("⨂ 取消高亮行 (进入新增模式)")
         btn_deselect.clicked.connect(lambda: table.clearSelection())
         
         tool_lay.addWidget(btn_add); tool_lay.addWidget(btn_del); tool_lay.addWidget(btn_deselect)
         lay.addLayout(tool_lay)
 
-        table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "🎯", "查", "改", "删"])
+        table.setHorizontalHeaderLabels(["☑", "态", "节点信息", "查", "改", "删"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         table.setColumnWidth(0, 30); table.setColumnWidth(1, 30); table.setColumnWidth(2, 450)
-        table.setColumnWidth(3, 40); table.setColumnWidth(4, 40); table.setColumnWidth(5, 40); table.setColumnWidth(6, 40)
+        table.setColumnWidth(3, 40); table.setColumnWidth(4, 40); table.setColumnWidth(5, 40)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.verticalHeader().setVisible(False)
@@ -455,10 +537,9 @@ class WebTiquConsole(QMainWindow):
         table.setItem(r, 2, QTableWidgetItem(info))
         table.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
         
-        btn_pick_row = QPushButton("🎯"); btn_pick_row.clicked.connect(lambda chk, tid=t.id: self.activate_pick_for_task(tid)); table.setCellWidget(r, 3, btn_pick_row)
-        btn_view = QPushButton("查"); btn_view.clicked.connect(lambda chk, tid=t.id: self.show_preview_by_id(tid)); table.setCellWidget(r, 4, btn_view)
-        btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); table.setCellWidget(r, 5, btn_edit)
-        btn_del = QPushButton("删"); btn_del.setStyleSheet("color: red;"); btn_del.clicked.connect(lambda chk, tid=t.id: self.delete_task_by_id(tid)); table.setCellWidget(r, 6, btn_del)
+        btn_view = QPushButton("查"); btn_view.clicked.connect(lambda chk, tid=t.id: self.show_preview_by_id(tid)); table.setCellWidget(r, 3, btn_view)
+        btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); table.setCellWidget(r, 4, btn_edit)
+        btn_del = QPushButton("删"); btn_del.setStyleSheet("color: red;"); btn_del.clicked.connect(lambda chk, tid=t.id: self.delete_task_by_id(tid)); table.setCellWidget(r, 5, btn_del)
 
     def _add_row_verify(self, t, info):
         r = self.table_verify.rowCount(); self.table_verify.insertRow(r)
@@ -575,17 +656,6 @@ class WebTiquConsole(QMainWindow):
         self.btn_pause.setStyleSheet(f"padding: 15px; font-weight: bold; {style}")
         self.worker.cmd_queue.put(("FREEZE_PAGE", v))
     
-    def activate_pick_for_task(self, task_id):
-        table, _ = self._get_active_table()
-        if table:
-            for i in range(table.rowCount()):
-                if table.item(i, 2).data(Qt.ItemDataRole.UserRole) == task_id:
-                    table.selectRow(i)
-                    break
-        self._locked_task_id = task_id  
-        self.btn_pick.setChecked(True)
-        self.update_status(f"🎯 已锁定目标，请在浏览器中点击对应元素...", "orange")
-
     def request_page_list(self):
         if hasattr(self, 'worker') and self.worker.isRunning():
             self.worker.cmd_queue.put(("LIST_PAGES", None))
@@ -622,19 +692,16 @@ class WebTiquConsole(QMainWindow):
 
         target_id = None
         
-        if hasattr(self, '_locked_task_id') and self._locked_task_id:
-            target_id = self._locked_task_id
+        current_row = table.currentRow()
+        if current_row >= 0:
+            target_id = table.item(current_row, 2).data(Qt.ItemDataRole.UserRole)
         else:
-            current_row = table.currentRow()
-            if current_row >= 0:
-                target_id = table.item(current_row, 2).data(Qt.ItemDataRole.UserRole)
-            else:
-                checked_ids = []
-                for i in range(table.rowCount()):
-                    if table.item(i, 0).checkState() == Qt.CheckState.Checked:
-                        checked_ids.append(table.item(i, 2).data(Qt.ItemDataRole.UserRole))
-                if len(checked_ids) == 1:
-                    target_id = checked_ids[0]
+            checked_ids = []
+            for i in range(table.rowCount()):
+                if table.item(i, 0).checkState() == Qt.CheckState.Checked:
+                    checked_ids.append(table.item(i, 2).data(Qt.ItemDataRole.UserRole))
+            if len(checked_ids) > 0:
+                target_id = checked_ids[0]
 
         if target_id:
             for t in self.payload.tasks:
@@ -652,8 +719,6 @@ class WebTiquConsole(QMainWindow):
         
         if self.btn_pick.isChecked():
             self.btn_pick.setChecked(False) 
-            
-        self._locked_task_id = None 
 
     def import_json(self):
         text = QApplication.clipboard().text()
