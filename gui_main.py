@@ -659,11 +659,10 @@ class WebTiquConsole(QMainWindow):
         
         payload_list = []
         for task in tasks_to_process:
-            # 严格依据你的协议组装请求包，去掉多余字段，只留三个核心对象
+            # 【终极对齐】：去掉 expected_op，只传角色名和粗抓生肉
             payload_list.append({
                 "task_id": task.id,
-                "role_name": task.role, # 经过 UI 编辑器洗练，此时已经是干净的英文 (如 send_button)
-                "expected_op": task.verify_mode, # 经过 UI 编辑器洗练，已经是 click/input/read
+                "role_name": task.role, 
                 "raw_evidence": {
                     "dom_snippets": [task.raw_html[:2500]],
                     "visible_text": [task.name] if task.name != "新控件" else [],
@@ -673,15 +672,15 @@ class WebTiquConsole(QMainWindow):
                 }
             })
         
-        system_prompt = """你现在是控件钥匙生成器，专门从粗糙、脏乱的 DOM 生肉中提炼出精准的控件定位器。
+        system_prompt = """你现在是控件钥匙生成器，专门从粗糙、脏乱的 DOM 生肉中提炼出精准的控件定位器。不负责动作执行，也不负责写测试脚本。
 你将收到一个包含多个控件对象的 JSON 数组。
 你的任务：
-遍历数组中的每一个对象，根据其 role_name、expected_op 和粗糙的 raw_evidence，提炼出可供程序自动化验收的唯一控件候选。
+遍历数组中的每一个对象，根据其 role_name 和粗糙的 raw_evidence，提炼出唯一的控件候选。
 
 要求：
 1. 必须返回一个 JSON 数组，数组元素与输入数组一一对应。
 2. 只返回 JSON，绝对不要输出 markdown 标记（如 ```json），不要做任何口语解释。
-3. 必须原样回传 task_id、role_name 和 expected_op。
+3. 必须原样回传 task_id 和 role_name。
 4. selector_type 只能是 css 或 xpath，优先提供最稳定、最不易随时间变动的选择器。
 5. normalized_selector 给出最终确定的主选择器。
 6. fallback_selectors 给出 1-2 个备选选择器数组，没有就返回空数组。
@@ -692,8 +691,7 @@ class WebTiquConsole(QMainWindow):
 [
   {
     "task_id": "原样回传的ID",
-    "role_name": "原样回传的role_name",
-    "expected_op": "原样回传的expected_op",
+    "role_name": "原样回传的角色名",
     "selector_type": "css",
     "normalized_selector": "button[data-testid='send']",
     "fallback_selectors": ["button[aria-label='Send']"],
@@ -708,7 +706,7 @@ class WebTiquConsole(QMainWindow):
         dlg.setWindowTitle(f"📡 批量提炼预览 (即将发送 {len(tasks_to_process)} 个控件证据)")
         dlg.resize(750, 550)
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("<b>👇 绝对精简版发往 DeepSeek 的 JSON 载荷协议，请确认：</b>"))
+        lay.addWidget(QLabel("<b>👇 发往 DeepSeek 的 JSON 载荷协议 (已精简分离)，请确认：</b>"))
         
         edit = QTextEdit()
         edit.setPlainText(payload_str)
@@ -825,12 +823,14 @@ class WebTiquConsole(QMainWindow):
     def test_captured_node(self, tid):
         t = next((x for x in self.payload.tasks if x.id == tid), None)
         
-        # 读取 AI 验收填装包，如果没有则生成生肉 Fallback
         ai_json_str = t.note if t.note and t.note.startswith('{') else "{}"
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
         
-        # 生成透明测试 JS，严格对接验收规则
+        # 解析本地 GUI 设定的多选验证项
+        checks = t.verify_mode.split(',') if t.verify_mode else ["exists"]
+        
+        # 兼容多选的增强版 JS 透明测试器
         js_code = f"""
 document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
     e.classList.remove('webtiqu-highlight');
@@ -841,7 +841,9 @@ document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
 let ai_json = {ai_json_str or "{}"};
 let sel = ai_json.normalized_selector || `{fallback_sel}`;
 let sel_type = ai_json.selector_type || '';
-let expected_op = ai_json.expected_op || 'read';
+
+// 从 GUI 传递的本地多选项配置
+let checks = {json.dumps(checks)};
 
 let els = [];
 try {{
@@ -855,19 +857,21 @@ try {{
     console.log('TEST_FAIL|选择器语法错误: ' + e.message);
 }}
 
-let result = {{ exists: false, visible: false, clickable: false, editable: false, text_readable: false, error: "" }};
+let result = {{}};
+checks.forEach(c => result[c] = false);
 
 if(els.length > 0) {{
     let el = els[0];
-    result.exists = true;
+    if (checks.includes("exists")) result.exists = true;
     
     let rect = el.getBoundingClientRect();
     let style = window.getComputedStyle(el);
-    result.visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
+    let is_visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
     
-    if (expected_op === 'click') result.clickable = result.visible && !el.disabled && style.pointerEvents !== 'none';
-    if (expected_op === 'input') result.editable = result.visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
-    if (expected_op === 'read') result.text_readable = (el.innerText || el.textContent || el.value) ? true : false;
+    if (checks.includes("visible")) result.visible = is_visible;
+    if (checks.includes("clickable")) result.clickable = is_visible && !el.disabled && style.pointerEvents !== 'none';
+    if (checks.includes("editable")) result.editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+    if (checks.includes("text_readable")) result.text_readable = (el.innerText || el.textContent || el.value) ? true : false;
     
     els.forEach(e => {{
         e.classList.add('webtiqu-highlight');
@@ -879,27 +883,27 @@ if(els.length > 0) {{
     console.log('TEST_SUCCESS|\\n' + JSON.stringify(result, null, 2));
 }} else {{
     result.error = "未在页面找到匹配的节点";
-    console.log('TEST_FAIL|' + JSON.stringify(result));
+    console.log('TEST_FAIL|\\n' + JSON.stringify(result, null, 2));
 }}
 """
         dlg = QDialog(self)
-        dlg.setWindowTitle("🔬 控件透明验收逻辑室 (JS 可编辑)")
+        dlg.setWindowTitle("🔬 控件透明验收逻辑室 (支持多项质检)")
         dlg.resize(800, 550)
         lay = QVBoxLayout(dlg)
         
         if ai_json_str != "{}":
-            lay.addWidget(QLabel("<b>📦 状态：已装载 DeepSeek 验收包！</b> 本地代码已根据预期目标智能自适应。"))
+            lay.addWidget(QLabel("<b>📦 状态：已装载 DeepSeek 候选钥匙！</b> 本地质检器将根据多选规则进行检测。"))
         else:
-            lay.addWidget(QLabel("<b>⚠️ 状态：未进行 AI 提炼！</b> 降级使用抓取的原始生肉进行保底测试。"))
+            lay.addWidget(QLabel("<b>⚠️ 状态：未经过 AI 提炼！</b> 降级使用抓取的原始生肉进行保底质检。"))
             
-        lay.addWidget(QLabel("👇 即将发往浏览器的审查探针代码，执行验收判定协议："))
+        lay.addWidget(QLabel("👇 即将发往浏览器的底层质检脚本，请审阅："))
         
         edit_js = QTextEdit()
         edit_js.setPlainText(js_code.strip())
         edit_js.setStyleSheet("font-family: Consolas; background: #2b2b2b; color: #a9b7c6; font-size: 14px; padding: 10px;")
         lay.addWidget(edit_js)
         
-        btn_run = QPushButton("🚀 在当前绑定网页中注入并执行验收判定")
+        btn_run = QPushButton("🚀 立即注入网页并执行质检")
         btn_run.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 12px; font-size: 14px;")
         btn_run.clicked.connect(lambda: [self.worker.cmd_queue.put(("EXECUTE_TEST_JS", edit_js.toPlainText())), dlg.accept()])
         lay.addWidget(btn_run)
@@ -990,8 +994,8 @@ if(els.length > 0) {{
     def add_manual_task(self):
         _, stat = self._get_active_table()
         if not stat: stat = "pending"
-        # 默认使用标准的内部英文，避免发给 AI 时出现乱码
-        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="button", role="other", verify_mode="click", collect_method="拾取", status=stat)
+        # 默认验法改为本地多选选项的基础值：exists (存在即定位)
+        new_task = Task(id=f"man_node_{time.time()}", name=f"新控件", hint="", type="button", role="other", verify_mode="exists", collect_method="拾取", status=stat)
         self._show_task_form(new_task, is_new=True)
 
     def edit_task_by_id(self, task_id):
@@ -999,14 +1003,14 @@ if(els.length > 0) {{
         if task: self._show_task_form(task)
 
     def _show_task_form(self, task, is_new=False):
+        from PyQt6.QtWidgets import QCheckBox # 局部引入多选框组件
         dlg = QDialog(self)
-        dlg.setWindowTitle("✏️ 节点属性映射 (设定发给 DeepSeek 的目标)" if not is_new else "➕ 添加新节点")
+        dlg.setWindowTitle("✏️ 节点属性映射 (设定目标与本地验收方案)" if not is_new else "➕ 添加新节点")
         lay = QFormLayout(dlg)
         
         e_name = QLineEdit(task.name)
         e_hint = QLineEdit(task.hint); e_hint.setPlaceholderText("选填，本地备注")
         
-        # 严格封装：UI 显示中文，底层存英文 control_kind (不发给 AI)
         e_type = QComboBox(); e_type.setEditable(True)
         type_opts = [("输入框", "input_field"), ("按钮", "button"), ("文本区", "text_block"), ("链接", "link"), ("选择器", "selector"), ("菜单项", "menu_item"), ("上传口", "upload_entry"), ("容器", "container"), ("其他", "other")]
         for cn, en in type_opts: e_type.addItem(f"{cn} ({en})", en)
@@ -1014,7 +1018,6 @@ if(els.length > 0) {{
         if idx >= 0: e_type.setCurrentIndex(idx)
         else: e_type.setCurrentText(task.type)
         
-        # 严格封装：UI 显示中文，底层存英文 role_name (必须发给 AI)
         e_role = QComboBox(); e_role.setEditable(True)
         role_opts = [("输入框", "composer_input"), ("发送按钮", "send_button"), ("停止按钮", "stop_button"), ("最后一条用户消息", "user_last_message"), ("最后一条助手消息", "assistant_last_message"), ("模型切换器", "model_selector"), ("上传按钮", "upload_button"), ("会话项", "conversation_item"), ("旧输入框", "legacy_text_input"), ("其他", "other")]
         for cn, en in role_opts: e_role.addItem(f"{cn} ({en})", en)
@@ -1025,31 +1028,35 @@ if(els.length > 0) {{
         e_collect = QComboBox(); e_collect.addItems(["拾取", "框选", "手填", "导入"])
         e_collect.setCurrentText(getattr(task, 'collect_method', '拾取'))
         
-        # 严格封装：验法直接映射发给 AI 的 expected_op
-        e_verify = QComboBox()
-        op_opts = [("点击", "click"), ("输入", "input"), ("读取", "read")]
-        for cn, en in op_opts: e_verify.addItem(f"{cn} ({en})", en)
+        # 【核心改造：本地验收方式改为多选 CheckBox】
+        verify_lay = QHBoxLayout()
+        verify_opts = [("定位", "exists"), ("可见", "visible"), ("可点", "clickable"), ("可输", "editable"), ("可读", "text_readable")]
+        checkboxes = []
         
-        # 自动兼容并转化旧数据库里的旧验法名
-        old_val = task.verify_mode
-        if old_val in ["仅定位", "可点击", "点击后状态变化"]: old_val = "click"
-        elif old_val == "可输入": old_val = "input"
-        elif old_val in ["读文本", "读属性", "状态监看"]: old_val = "read"
+        old_vals = task.verify_mode.split(',') if task.verify_mode else []
+        # 向下兼容历史单选词
+        if "click" in old_vals or task.verify_mode in ["仅定位", "可点击", "点击后状态变化", "点击"]: old_vals.extend(["exists", "visible", "clickable"])
+        if "input" in old_vals or task.verify_mode in ["可输入", "输入"]: old_vals.extend(["exists", "visible", "editable"])
+        if "read" in old_vals or task.verify_mode in ["读文本", "读属性", "状态监看", "读取"]: old_vals.extend(["exists", "text_readable"])
         
-        idx = e_verify.findData(old_val)
-        if idx >= 0: e_verify.setCurrentIndex(idx)
-        else: e_verify.setCurrentText(old_val)
-        
+        for cn, en in verify_opts:
+            cb = QCheckBox(f"{cn}({en})")
+            cb.setProperty("en_val", en)
+            if en in old_vals or (not old_vals and en == "exists"):
+                cb.setChecked(True)
+            checkboxes.append(cb)
+            verify_lay.addWidget(cb)
+            
         e_sel = QLineEdit(task.final_selector) 
         e_sel.setPlaceholderText("留空即可，将在 AI 验收通过后回填")
         
         lay.addRow("名字 (必填):", e_name); lay.addRow("备注说明:", e_hint)
         lay.addRow("类型 (What, 本地):", e_type); lay.addRow("角色 (Why, 送AI):", e_role)
-        lay.addRow("采集方式:", e_collect); lay.addRow("验法 (How, 送AI):", e_verify)
+        lay.addRow("采集方式:", e_collect); lay.addRow("验收项 (本地多选):", verify_lay)
         lay.addRow("最终选择器:", e_sel)
         
         btn_save = QPushButton("保存")
-        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.currentData() or e_type.currentText(), e_role.currentData() or e_role.currentText(), e_collect.currentText(), e_verify.currentData() or e_verify.currentText(), e_sel.text(), is_new), dlg.accept()])
+        btn_save.clicked.connect(lambda: [self._save_form(task, e_name.text(), e_hint.text(), e_type.currentData() or e_type.currentText(), e_role.currentData() or e_role.currentText(), e_collect.currentText(), ",".join([cb.property("en_val") for cb in checkboxes if cb.isChecked()]), e_sel.text(), is_new), dlg.accept()])
         lay.addRow("", btn_save); dlg.exec()
 
     def _save_form(self, task, name, hint, typ, role, collect, verify, sel, is_new):
