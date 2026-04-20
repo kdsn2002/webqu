@@ -17,7 +17,7 @@ from PyQt6.QtGui import QColor, QBrush, QFont
 from db_manager import TaskDBManager, TaskPayload, Task, PageMaterial, ExportMeta
 
 # =================================================================
-# API 历史记录查看器
+# API 历史记录查看器 (恢复)
 # =================================================================
 class HistoryDialog(QDialog):
     def __init__(self, db_manager, parent=None):
@@ -93,6 +93,7 @@ class ApiWorker(QThread):
 class PlaywrightWorker(QThread):
     status_updated = pyqtSignal(str, str); element_captured = pyqtSignal(str, str)
     parent_crawled = pyqtSignal(str); test_result = pyqtSignal(bool, str)
+    page_connected = pyqtSignal(str) # 【新增信号】：专门用于回传绑定的页面信息
 
     def __init__(self):
         super().__init__(); self.cmd_queue = queue.Queue(); self.running = True
@@ -105,6 +106,9 @@ class PlaywrightWorker(QThread):
                     browser = p.chromium.connect_over_cdp("http://localhost:9222")
                     page = browser.contexts[0].pages[0]
                     self.status_updated.emit(f"✅ 已接管: {page.title()[:15]}...", "green")
+                    
+                    # 【核心修改】：触发绑定页面的详情
+                    self.page_connected.emit(f"【{page.title()[:20]}】{page.url[:40]}...")
 
                     def handle_console(msg):
                         t = msg.text
@@ -158,11 +162,17 @@ class WebTiquConsole(QMainWindow):
         self.worker.element_captured.connect(self.on_captured)
         self.worker.parent_crawled.connect(self.on_parent_crawled)
         self.worker.test_result.connect(self.on_test_result)
+        self.worker.page_connected.connect(self.update_page_info) # 【新增绑定】：连接新信号
         self.worker.start()
 
     def update_status(self, text, color):
         self.status_label.setText(text)
         self.status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+
+    # 【新增功能函数】：更新右下角页面信息
+    def update_page_info(self, info_str):
+        self.page_info_label.setText(f"🔗 页面: {info_str}")
+        self.page_info_label.setStyleSheet("color: #1565c0; font-weight: bold;")
 
     def on_test_result(self, success, msg):
         if success:
@@ -209,7 +219,15 @@ class WebTiquConsole(QMainWindow):
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
         pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
-        self.status_label = QLabel("流水线准备就绪..."); main_layout.addWidget(self.status_label)
+        # 【核心修改】：底部状态栏分为左右两端
+        status_bar_lay = QHBoxLayout()
+        self.status_label = QLabel("流水线准备就绪...")
+        self.page_info_label = QLabel("🔗 页面: 未连接")
+        self.page_info_label.setStyleSheet("color: gray; font-weight: bold;")
+        status_bar_lay.addWidget(self.status_label)
+        status_bar_lay.addStretch()
+        status_bar_lay.addWidget(self.page_info_label)
+        main_layout.addLayout(status_bar_lay)
 
     # ---------------- 动态构建标签页 ----------------
     def init_collect_tab(self, parent, status_filter):
@@ -592,7 +610,6 @@ class WebTiquConsole(QMainWindow):
         
     def open_history(self): HistoryDialog(self.db, self).exec()
 
-    # 【修复：补充遗漏的 clear_tasks】
     def clear_tasks(self):
         if QMessageBox.question(self, "确认清空", "这会删除当前项目的所有节点，确定吗？") == QMessageBox.StandardButton.Yes:
             self.payload.tasks.clear()
