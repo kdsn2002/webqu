@@ -785,34 +785,69 @@ class WebTiquConsole(QMainWindow):
         self.api_thread_verify.start()
 
     def on_verify_ai_final(self, success, msg, content, task_id, req_title, req_payload):
+        # 正式将提炼结果落库保存
         self.db.save_api_history(req_title, req_payload, content)
         
         if success:
             try:
-                ai_results = json.loads(content)
-                # 兼容大模型返回单体对象或数组的情况
+                # 强力清洗：去掉大模型自作聪明的 markdown 外壳
+                clean_content = content.strip()
+                if clean_content.startswith("```"):
+                    lines = clean_content.split('\n')
+                    if len(lines) > 1 and lines[0].startswith("```"):
+                        lines = lines[1:]
+                    if len(lines) > 0 and lines[-1].strip() == "```":
+                        lines = lines[:-1]
+                    clean_content = "\n".join(lines).strip()
+
+                ai_results = json.loads(clean_content)
+                # 兼容大模型返回的是单个字典还是数组
                 if isinstance(ai_results, dict):
                     ai_results = [ai_results]
                     
                 updated_count = 0
+                match_log = []
+                
                 for ai_res in ai_results:
-                    target_id = ai_res.get("task_id")
-                    target_source = ai_res.get("source_name")
+                    # 强制转为字符串，防止 ID 类型（数字/字符串）不匹配
+                    target_id = str(ai_res.get("task_id", ""))
+                    target_source = str(ai_res.get("source_name", ""))
                     
-                    # 优先使用 task_id 绑定，降级使用 source_name 绑定
+                    found = False
+                    # 优先使用 task_id，如果没有 task_id 且不是批量处理，则降级使用传入的单一 task_id
+                    if not target_id and task_id != "BATCH_PROCESS":
+                        target_id = str(task_id)
+                        
                     for t in self.payload.tasks:
-                        if (target_id and t.id == target_id) or (not target_id and target_source and t.name == target_source) or (not target_id and not target_source and t.id == task_id):
+                        # 三重绑定逻辑：精准ID -> 任务名称 -> 单一兜底
+                        if (target_id and str(t.id) == target_id) or \
+                           (not target_id and target_source and t.name == target_source):
                             t.final_selector = ai_res.get("normalized_selector", "")
                             t.note = json.dumps(ai_res, ensure_ascii=False)
                             updated_count += 1
+                            match_log.append(f"✅ 已装填: {t.name}")
+                            found = True
                             break
+                            
+                    if not found:
+                         match_log.append(f"❌ 未匹配到目标: {target_source or target_id}")
                             
                 self.db.save_payload(self.payload)
                 self.refresh_lists()
+                
                 self.update_status(f"✅ 提炼成功！已装填 {updated_count} 个控件", "green")
-                QMessageBox.information(self, "提炼成功", f"DeepSeek 协议返回内容已入库，成功解析并装填了 {updated_count} 个控件的钥匙！\n\n{content}")
+                
+                # 弹出更详尽的装填报告，支持滚动查看
+                report = f"<b>批量提炼结果装填报告：</b><br>{'<br>'.join(match_log)}<br><br><b>原始清洗后 JSON：</b><pre>{clean_content}</pre>"
+                msg_box = QMessageBox(self)
+                msg_box.setWindowTitle(f"提炼完成 - 装填了 {updated_count} 个")
+                msg_box.setTextFormat(Qt.TextFormat.RichText)
+                msg_box.setText(report)
+                msg_box.exec()
+                
             except Exception as e:
-                QMessageBox.warning(self, "JSON 解析失败", f"大模型未返回标准 JSON:\n{str(e)}\n\n原文：\n{content}")
+                self.update_status("❌ JSON 解析解析失败", "red")
+                QMessageBox.warning(self, "数据解析异常", f"大模型未返回标准 JSON:\n{str(e)}\n\n原文：\n{content}")
         else:
             QMessageBox.critical(self, "AI 请求失败", msg)
 

@@ -53,14 +53,14 @@ class TaskDBManager:
         cursor.execute('''CREATE TABLE IF NOT EXISTS sessions 
                           (site_key TEXT PRIMARY KEY, payload_json TEXT)''')
         try:
-            cursor.execute("ALTER TABLE sessions ADD COLUMN last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+            cursor.execute("ALTER TABLE sessions ADD COLUMN last_updated TIMESTAMP DEFAULT datetime('now','localtime')")
         except sqlite3.OperationalError:
             pass
         cursor.execute('''CREATE TABLE IF NOT EXISTS api_settings 
                           (id INTEGER PRIMARY KEY CHECK (id = 1), api_key TEXT, base_url TEXT, model_name TEXT)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS api_history 
                           (id INTEGER PRIMARY KEY AUTOINCREMENT, 
-                           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, 
+                           created_at TIMESTAMP DEFAULT (datetime('now','localtime')), 
                            title TEXT,
                            request_payload TEXT, 
                            response_data TEXT)''')
@@ -158,7 +158,9 @@ class TaskDBManager:
     def save_api_history(self, title: str, req_data: str, resp_data: str):
         conn = sqlite3.connect(self.db_name)
         cursor = conn.cursor()
-        cursor.execute('INSERT INTO api_history (title, request_payload, response_data) VALUES (?, ?, ?)', (title, req_data, resp_data))
+        # 显式插入本地时间，确保即使旧表结构不改也能对上时间
+        cursor.execute("INSERT INTO api_history (title, request_payload, response_data, created_at) VALUES (?, ?, ?, datetime('now','localtime'))", 
+                       (title, req_data, resp_data))
         conn.commit()
         conn.close()
 
