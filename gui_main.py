@@ -967,7 +967,6 @@ class WebTiquConsole(QMainWindow):
         from PyQt6.QtCore import Qt, QTimer
         
         t = next((x for x in self.payload.tasks if x.id == tid), None)
-        
         ai_json_str = t.note if t.note and t.note.startswith('{') else "{}"
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
@@ -982,59 +981,75 @@ class WebTiquConsole(QMainWindow):
         
         warnings = []
         if sel_type == "xpath" and sel.startswith("/") and len(sel.split('/')) > 6:
-            warnings.append("🧨 <b>【高危/脆性】</b> 绝对 XPath 路径过长！页面稍有变动就会失效。")
+            warnings.append("🧨 <b>【高危/脆性】</b> 绝对 XPath 过长，极易失效。")
         if sel_type == "css" and (sel.startswith("div[") or sel == "div"):
-            warnings.append("⚠️ <b>【宽泛/容器】</b> 命中容器风险！极易命中外层非可交互区域。")
-            
+            warnings.append("⚠️ <b>【宽泛/容器】</b> 存在命中外层非可交互区域的风险。")
         static_report = "<br>".join(warnings) if warnings else "🟢 <b>【静态质检通过】</b> 选择器格式健康。"
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
-        dlg.resize(1150, 880)
+        dlg.resize(1150, 850)
         lay = QVBoxLayout(dlg)
         
-        # 0. 网页连接工具栏
-        gb_web = QGroupBox("🌐 目标网页连接与接管")
-        lay_web = QHBoxLayout(gb_web)
-        lay_web.addWidget(QLabel("当前可用网页："))
-        combo_pages = QComboBox()
-        from PyQt6.QtWidgets import QSizePolicy
-        combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        
-        def refresh_pages():
-            combo_pages.clear()
-            if hasattr(self, 'available_pages'):
-                for i, pg in enumerate(self.available_pages):
-                    try:
-                        title = pg.title()
-                        url = pg.url
-                        combo_pages.addItem(f"[{i}] {title[:30]}... - {url[:40]}", i)
-                    except: pass
-        refresh_pages()
-        
-        btn_refresh = QPushButton("🔄 刷新网页列表")
-        btn_refresh.clicked.connect(lambda: [self.worker.cmd_queue.put(("LIST_PAGES", "")), QTimer.singleShot(500, refresh_pages)])
-        
-        btn_bind = QPushButton("🔗 接管并置前")
-        btn_bind.setStyleSheet("background-color: #bbdefb; font-weight: bold;")
-        btn_bind.clicked.connect(lambda: self.worker.cmd_queue.put(("BIND_PAGE", combo_pages.currentData())) if combo_pages.currentData() is not None else None)
-        
-        lay_web.addWidget(combo_pages)
-        lay_web.addWidget(btn_refresh)
-        lay_web.addWidget(btn_bind)
-        lay.addWidget(gb_web)
-        
-        # 1. 原始上下文与AI钥匙区
-        gb_ctx = QGroupBox("📦 原始证据 & DeepSeek 钥匙")
-        lay_ctx = QHBoxLayout(gb_ctx)
-        txt_ctx = QTextEdit()
-        txt_ctx.setReadOnly(True)
-        txt_ctx.setStyleSheet("font-family: Consolas; background: #1e1e1e; color: #d4d4d4; font-size: 13px;")
         raw_info = {"task_name": t.name, "raw_path": t.raw_path, "raw_html": t.raw_html[:1500] if t.raw_html else ""}
-        ctx_str = f"【原始生肉证据】:\n{json.dumps(raw_info, indent=2, ensure_ascii=False)}\n\n【当前装配钥匙】:\n{json.dumps(ai_data, indent=2, ensure_ascii=False)}"
-        txt_ctx.setPlainText(ctx_str)
-        lay_ctx.addWidget(txt_ctx)
-        lay.addWidget(gb_ctx, stretch=1)
+        
+        # 1. 顶部操作区 (隐藏明文，改为三个功能按钮)
+        gb_ctx = QGroupBox("📦 节点数据与历史操作")
+        lay_ctx = QHBoxLayout(gb_ctx)
+        
+        btn_cpy_raw = QPushButton("📋 复制原始证据")
+        btn_cpy_raw.clicked.connect(lambda: QApplication.clipboard().setText(json.dumps(raw_info, indent=2, ensure_ascii=False)))
+        
+        btn_cpy_key = QPushButton("📋 复制当前钥匙")
+        btn_cpy_key.clicked.connect(lambda: QApplication.clipboard().setText(json.dumps(ai_data, indent=2, ensure_ascii=False)))
+        
+        btn_history = QPushButton("🗄️ AI 返回记录 (弹窗切换)")
+        btn_history.setStyleSheet("background-color: #ffe082; font-weight: bold;")
+        
+        def show_history():
+            hdlg = QDialog(dlg)
+            hdlg.setWindowTitle(f"🗄️ [{t.name}] 的专属 AI 钥匙历史记录")
+            hdlg.resize(700, 400)
+            hlay = QVBoxLayout(hdlg)
+            table = QTableWidget(0, 3)
+            table.setHorizontalHeaderLabels(["生成时间", "返回的选择器 (预览)", "操作"])
+            table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            
+            all_hist = self.db.get_api_history()
+            for r in all_hist:
+                try:
+                    data = json.loads(r['result'])
+                    if isinstance(data, dict): data = [data]
+                    for item in data:
+                        if str(item.get("task_id", "")) == str(t.id) or str(item.get("source_name", "")) == t.name:
+                            row = table.rowCount()
+                            table.insertRow(row)
+                            table.setItem(row, 0, QTableWidgetItem(r['time']))
+                            table.setItem(row, 1, QTableWidgetItem(item.get("normalized_selector", "")[:50] + "..."))
+                            
+                            btn_load = QPushButton("⬇️ 加载此钥匙")
+                            def make_load(val):
+                                return lambda: [
+                                    setattr(t, 'final_selector', val.get("normalized_selector", "")),
+                                    setattr(t, 'note', json.dumps(val, ensure_ascii=False)),
+                                    self.db.save_payload(self.payload),
+                                    QMessageBox.information(hdlg, "加载成功", "钥匙已覆盖！请关闭当前验收室并重新打开以刷新生效。"),
+                                    hdlg.accept(), dlg.accept()
+                                ]
+                            btn_load.clicked.connect(make_load(item))
+                            table.setCellWidget(row, 2, btn_load)
+                except: pass
+            if table.rowCount() == 0:
+                hlay.addWidget(QLabel("当前控件暂无 AI 提炼历史记录。"))
+            hlay.addWidget(table)
+            hdlg.exec()
+            
+        btn_history.clicked.connect(show_history)
+        lay_ctx.addWidget(btn_cpy_raw)
+        lay_ctx.addWidget(btn_cpy_key)
+        lay_ctx.addWidget(btn_history)
+        lay.addWidget(gb_ctx)
         
         # 2. 静态预警区
         gb_warn = QGroupBox("🛡️ 静态分析预警")
@@ -1042,8 +1057,8 @@ class WebTiquConsole(QMainWindow):
         lay_warn.addWidget(QLabel(f"<div style='background:#ffebee; padding:5px; border:1px solid #ffcdd2;'>{static_report}</div>"))
         lay.addWidget(gb_warn)
         
-        # 3. 动态质检区 (左表右码平行布局)
-        gb_dyn = QGroupBox("🎯 动态质检区 (点击左侧项，右侧即生成专属测试脚本)")
+        # 3. 动态质检区
+        gb_dyn = QGroupBox("🎯 动态质检区")
         lay_dyn = QHBoxLayout(gb_dyn)
         
         left_pane = QWidget()
@@ -1078,16 +1093,20 @@ class WebTiquConsole(QMainWindow):
             
         lay_left.addWidget(table_modes)
         
-        btn_run_js = QPushButton("🚀 运行左侧选中验收项")
-        btn_run_js.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 12px; font-size: 14px;")
-        lay_left.addWidget(btn_run_js)
+        # 修改并排的两个按钮
+        btn_lay_action = QHBoxLayout()
+        btn_verify = QPushButton("✅ 验收")
+        btn_verify.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 10px;")
+        btn_ai_retry = QPushButton("🤖 AI 重验")
+        btn_ai_retry.setStyleSheet("background-color: #ffcc80; font-weight: bold; padding: 10px;")
+        btn_lay_action.addWidget(btn_verify)
+        btn_lay_action.addWidget(btn_ai_retry)
+        lay_left.addLayout(btn_lay_action)
         
         def get_js(check_mode):
             return f"""(() => {{
     document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
-        e.style.outline = '';
-        e.style.backgroundColor = '';
-        e.classList.remove('webtiqu-highlight');
+        e.style.outline = ''; e.style.backgroundColor = ''; e.classList.remove('webtiqu-highlight');
     }});
 
     let sel = {json.dumps(sel)};
@@ -1103,15 +1122,18 @@ class WebTiquConsole(QMainWindow):
             els = Array.from(document.querySelectorAll(sel));
         }}
     }} catch(e) {{
-        return {{ success: false, details: {{ check_mode: check_mode, error: '选择器语法错误: ' + e.message }} }};
+        return {{ success: false, details: {{ check_mode: check_mode, error: '语法错误: ' + e.message }} }};
     }}
 
     if(els.length === 0) return {{ success: false, details: {{ check_mode: check_mode, error: "未在网页中找到匹配的节点" }} }};
 
     let el = els[0];
     let result = {{ check_mode: check_mode, found_count: els.length, node_name: el.tagName }};
+    
+    // 【核心改进】：抓取错误节点的真实 HTML 快照反馈给 AI
+    try {{ result.html_snapshot = el.outerHTML.substring(0, 500); }} catch(e){{}}
+    
     let passed = false;
-
     let rect = el.getBoundingClientRect();
     let style = window.getComputedStyle(el);
     let is_visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
@@ -1123,7 +1145,7 @@ class WebTiquConsole(QMainWindow):
     }} else if (check_mode === 'clickable') {{
         passed = is_visible && !el.disabled && style.pointerEvents !== 'none';
         if (passed) {{
-            try {{ el.scrollIntoView({{behavior: "smooth", block: "center"}}); el.focus(); el.click(); result.msg = "已成功派发 click() 及 focus() 事件"; }}
+            try {{ el.scrollIntoView({{behavior: "smooth", block: "center"}}); el.focus(); el.click(); result.msg = "派发 click() 成功"; }}
             catch(e) {{ result.msg = "派发点击失败: " + e.message; }}
         }} else result.msg = "不可点击 (被隐藏/禁用或拦截)";
     }} else if (check_mode === 'editable') {{
@@ -1137,7 +1159,7 @@ class WebTiquConsole(QMainWindow):
                     el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                     result.msg = "成功写入测试文本: " + test_text;
                 }} catch(e) {{ result.msg = "强行写入失败: " + e.message; }}
-            }} else result.msg = "节点是合法的可编辑区 (本次仅探测未写入)";
+            }} else result.msg = "节点可编辑 (本次未写入)";
         }} else result.msg = "不可编辑 (未命中真实 input/textarea)";
     }} else if (check_mode === 'text_readable') {{
         let txt = el.innerText || el.textContent || el.value || "";
@@ -1164,7 +1186,6 @@ class WebTiquConsole(QMainWindow):
         right_pane = QWidget()
         lay_right = QVBoxLayout(right_pane)
         lay_right.setContentsMargins(0, 0, 0, 0)
-        
         edit_js = QTextEdit()
         edit_js.setStyleSheet("font-family: Consolas; background: #2b2b2b; color: #a9b7c6; font-size: 13px;")
         
@@ -1175,19 +1196,14 @@ class WebTiquConsole(QMainWindow):
             
         table_modes.currentCellChanged.connect(lambda r, c, pr, pc: update_js(r))
         
-        btn_cpy_js = QPushButton("📋 复制本项质检脚本")
-        btn_cpy_js.clicked.connect(lambda: QApplication.clipboard().setText(edit_js.toPlainText()))
-        
-        lay_right.addWidget(QLabel("📝 专属动态探测脚本 (执行前可修改):"))
+        lay_right.addWidget(QLabel("📝 动态脚本 (可编辑):"))
         lay_right.addWidget(edit_js)
-        lay_right.addWidget(btn_cpy_js)
-        
         lay_dyn.addWidget(left_pane, stretch=4)
         lay_dyn.addWidget(right_pane, stretch=6)
-        lay.addWidget(gb_dyn, stretch=2)
+        lay.addWidget(gb_dyn, stretch=3)
         
-        # 4. 实时追踪日志区
-        gb_log = QGroupBox("🖥️ 实时追踪日志")
+        # 4. 实时日志区
+        gb_log = QGroupBox("🖥️ 实时日志反馈")
         lay_log = QVBoxLayout(gb_log)
         log_panel = QTextEdit()
         log_panel.setReadOnly(True)
@@ -1195,33 +1211,31 @@ class WebTiquConsole(QMainWindow):
         lay_log.addWidget(log_panel)
         lay.addWidget(gb_log, stretch=2)
 
-        # 5. 底部反思输出区
-        btn_cpy_all = QPushButton("🌟 提取勾选的报错项，生成 DeepSeek 重判提示词")
+        # 5. 底部巨型紫色按钮
+        btn_cpy_all = QPushButton("🌟 复制全部 (UI全量信息打包)")
         btn_cpy_all.setStyleSheet("background: #ce93d8; font-weight: bold; padding: 12px; font-size: 14px;")
         lay.addWidget(btn_cpy_all)
 
         def execute_test():
             js_script = edit_js.toPlainText()
             row = table_modes.currentRow()
-            if row < 0: 
-                QMessageBox.warning(dlg, "提示", "请先在左侧表格中选中一项验收方式！")
-                return
+            if row < 0: return QMessageBox.warning(dlg, "提示", "请先在左侧表格中选中一项验收方式！")
             active_mode = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             
             if active_mode == "editable":
-                text, ok = QInputDialog.getText(dlg, "模拟强行输入探测", "请输入需要强行灌入网页的测试文字：\n(留空则仅探测区域合法性，不写入)")
+                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空不写入)：")
                 if not ok: return
                 if text:
                     safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n')
                     js_script = js_script.replace('__WEBTiqu_TEST_INPUT__', safe_text)
             
-            log_panel.append(f"\n--- [发起探测 {time.strftime('%H:%M:%S')}] 正在注入浏览器... ---")
+            log_panel.append(f"\n--- [发起探测 {time.strftime('%H:%M:%S')}] 注入执行... ---")
             self.worker.cmd_queue.put(("EXECUTE_TEST_JS", js_script))
 
-        btn_run_js.clicked.connect(execute_test)
+        btn_verify.clicked.connect(execute_test)
         
         def handle_test_result(success, msg):
-            if '"silent": true' in msg or '"silent":true' in msg or "'silent': true" in msg: return
+            if '"silent": true' in msg or "'silent': true" in msg: return
             status_icon = "✅ 【判定成功】" if success else "❌ 【判定失败】"
             color = "#00ff00" if success else "#ff5555"
             log_panel.append(f"<span style='color:{color};'>[{time.strftime('%H:%M:%S')}] {status_icon}<br>{msg}</span><br>")
@@ -1232,39 +1246,48 @@ class WebTiquConsole(QMainWindow):
                 if c_mode:
                     for i in range(table_modes.rowCount()):
                         if table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole) == c_mode:
-                            res_item = table_modes.item(i, 1)
-                            res_item.setText("✅ 通过" if success else f"❌ 失败")
-                            res_item.setForeground(QBrush(QColor("green") if success else QColor("red")))
-                            # 失败则自动勾选“反馈给AI”
-                            if not success:
-                                table_modes.item(i, 2).setCheckState(Qt.CheckState.Checked)
+                            table_modes.item(i, 1).setText("✅ 通过" if success else f"❌ 失败")
+                            table_modes.item(i, 1).setForeground(QBrush(QColor("green") if success else QColor("red")))
+                            if not success: table_modes.item(i, 2).setCheckState(Qt.CheckState.Checked)
                             break
+                            
+                # 如果失败，且捕获到了错误 HTML，打印到日志里给用户看
+                if not success and res.get("html_snapshot"):
+                    log_panel.append(f"<span style='color:orange;'>[捕获的错误节点片段快照]:<br>{res['html_snapshot']}</span><br>")
             except: pass
             
         self._active_test_callback = handle_test_result
         
+        # 复制全部按钮逻辑
         def do_copy_all():
+            log_text = log_panel.toPlainText()
+            all_info = f"【全部UI信息打包】\n\n[原始生肉]\n{json.dumps(raw_info, ensure_ascii=False)}\n\n[当前钥匙]\n{json.dumps(ai_data, ensure_ascii=False)}\n\n[底层日志]\n{log_text}"
+            QApplication.clipboard().setText(all_info)
+            QMessageBox.information(dlg, "复制成功", "已将当前界面所有上下文打包至剪贴板！")
+        btn_cpy_all.clicked.connect(do_copy_all)
+
+        # AI 重验按钮逻辑：精准打包失败项并包含错误 HTML 快照
+        def do_ai_retry():
             chk_res = []
             for i in range(table_modes.rowCount()):
                 if table_modes.item(i, 2).checkState() == Qt.CheckState.Checked:
-                    chk_res.append(f" - 验收维度 [{table_modes.item(i, 0).text()}] 失败，测试反馈为: {table_modes.item(i, 1).text()}")
-                    
-            if not chk_res:
-                chk_res.append(" (本次无打钩失败项，仅要求优化或重选候选)")
-                    
-            all_info = f"【系统提示】: \n你之前提供的控件钥匙在本地自动化验收中失败。请根据以下日志和反馈重新提炼。\n\n"
-            all_info += f"{ctx_str}\n\n【本地人工质检与自动验收报错反馈】\n" + "\n".join(chk_res) 
-            all_info += f"\n\n请不要使用外层容器，需要直达可操作的最内层节点，且保证稳定。\n请重新输出新的 keys 候选！"
+                    chk_res.append(f" - [{table_modes.item(i, 0).text()}] 验收失败，反馈: {table_modes.item(i, 1).text()}")
             
-            QApplication.clipboard().setText(all_info)
-            QMessageBox.information(dlg, "提示词已生成", "已将【原始数据】+【报错证据】+【修正命令】打包复制到了剪贴板！\n请直接去大模型对话框里粘贴，让它重新思考！")
+            prompt = f"【系统提示】: \n你之前提供的钥匙在本地验收中失败。请根据以下日志重新提炼。\n\n"
+            prompt += f"【原始数据】:\n{json.dumps(raw_info, ensure_ascii=False)}\n\n"
+            prompt += f"【你给的错误钥匙】:\n{json.dumps(ai_data, ensure_ascii=False)}\n\n"
+            prompt += f"【报错反馈】\n" + "\n".join(chk_res) + "\n\n"
+            prompt += f"【底层运行日志 (包含错误命中的 HTML 快照，请参考它向内或向外寻找真正的控件)】:\n{log_panel.toPlainText()}\n\n"
+            prompt += f"请不要使用外层容器，需要直达最内层节点！请重新输出新的 JSON 候选！"
             
-        btn_cpy_all.clicked.connect(do_copy_all)
+            QApplication.clipboard().setText(prompt)
+            QMessageBox.information(dlg, "AI 重验提示词已生成", "已将【原始数据】+【你命中的错误HTML】+【修正命令】打包并复制！\n请关窗后在主界面点击【呼叫 DeepSeek 提炼】贴入对话框！")
+            
+        btn_ai_retry.clicked.connect(do_ai_retry)
 
         def on_dialog_closed():
             self._active_test_callback = None
-            clean_js = "(() => { document.querySelectorAll('.webtiqu-highlight').forEach(e => { e.style.outline=''; e.style.backgroundColor=''; e.classList.remove('webtiqu-highlight'); }); return {success: true, details: {silent: true}}; })();"
-            self.worker.cmd_queue.put(("EXECUTE_TEST_JS", clean_js))
+            self.worker.cmd_queue.put(("EXECUTE_TEST_JS", "(() => { document.querySelectorAll('.webtiqu-highlight').forEach(e => { e.style.outline=''; e.style.backgroundColor=''; e.classList.remove('webtiqu-highlight'); }); return {success: true, details: {silent: true}}; })();"))
             
         dlg.finished.connect(on_dialog_closed)
         table_modes.selectRow(0) 
