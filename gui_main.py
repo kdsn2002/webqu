@@ -944,7 +944,27 @@ class WebTiquConsole(QMainWindow):
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
         
-        # 解析本地 GUI 设定的多选验证项
+        # 1. 解析 AI 提取的专属钥匙数据
+        ai_data = {}
+        try: ai_data = json.loads(ai_json_str)
+        except: pass
+        
+        sel = ai_data.get("normalized_selector", fallback_sel)
+        sel_type = ai_data.get("selector_type", "")
+        conf = float(ai_data.get("confidence", 1.0))
+        
+        # 2. 落实 GPT 的建议：Selector 静态质量判定规则 v1
+        warnings = []
+        if sel_type == "xpath" and sel.startswith("/") and len(sel.split('/')) > 6:
+            warnings.append("🧨 <b>【高危/脆性】</b> 绝对 XPath 路径过长！页面稍有变动就会失效，强烈建议打回！")
+        if sel_type == "css" and (sel.startswith("div[") or sel == "div"):
+            warnings.append("⚠️ <b>【宽泛/容器】</b> 选择器基于 div 泛标签，可能命中的是外层容器而非输入/点击控件本体，请谨慎！")
+        if conf < 0.85:
+            warnings.append(f"⚠️ <b>【低置信度】</b> AI 对此选择器的自信度仅有 {conf}，极大概率存在问题。")
+            
+        static_report = "<br>".join(warnings) if warnings else "🟢 <b>【静态质检通过】</b> 选择器格式看似健康稳定。"
+
+        # 3. 解析本地 GUI 设定的多选验证项
         checks = t.verify_mode.split(',') if t.verify_mode else ["exists"]
         
         # 兼容多选的增强版 JS 透明测试器
@@ -955,14 +975,11 @@ document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
     e.style.backgroundColor = '';
 }});
 
-let ai_json = {ai_json_str or "{}"};
-let sel = ai_json.normalized_selector || `{fallback_sel}`;
-let sel_type = ai_json.selector_type || '';
-
-// 从 GUI 传递的本地多选项配置
+let sel = `{sel}`;
+let sel_type = '{sel_type}';
 let checks = {json.dumps(checks)};
-
 let els = [];
+
 try {{
     if (sel_type === 'xpath' || sel.startsWith('/') || sel.startsWith('(')) {{
         let nodes = document.evaluate(sel, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
@@ -996,7 +1013,6 @@ if(els.length > 0) {{
         e.style.backgroundColor = 'rgba(0, 255, 0, 0.2)';
     }});
     el.scrollIntoView({{behavior: "smooth", block: "center"}});
-    
     console.log('TEST_SUCCESS|\\n' + JSON.stringify(result, null, 2));
 }} else {{
     result.error = "未在页面找到匹配的节点";
@@ -1004,23 +1020,29 @@ if(els.length > 0) {{
 }}
 """
         dlg = QDialog(self)
-        dlg.setWindowTitle("🔬 控件透明验收逻辑室 (支持多项质检)")
-        dlg.resize(800, 550)
+        dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
+        dlg.resize(850, 750)
         lay = QVBoxLayout(dlg)
         
+        # 顶部：当前绑定状态展示
         if ai_json_str != "{}":
-            lay.addWidget(QLabel("<b>📦 状态：已装载 DeepSeek 候选钥匙！</b> 本地质检器将根据多选规则进行检测。"))
+            status_lbl = QLabel(f"<b>📦 当前装配的 DeepSeek 钥匙：</b><br><pre style='background:#f0f4c3; padding:5px;'>{json.dumps(ai_data, indent=2, ensure_ascii=False)}</pre>")
         else:
-            lay.addWidget(QLabel("<b>⚠️ 状态：未经过 AI 提炼！</b> 降级使用抓取的原始生肉进行保底质检。"))
+            status_lbl = QLabel("<b>⚠️ 状态：未经过 AI 提炼！</b> 降级使用抓取的原始生肉进行保底质检。")
+        lay.addWidget(status_lbl)
+        
+        # 中间：静态预警判卷机制
+        report_lbl = QLabel(f"<b>🛡️ 静态分析预警：</b><br><div style='background:#ffebee; padding:10px; border:1px solid #ffcdd2;'>{static_report}</div>")
+        lay.addWidget(report_lbl)
             
-        lay.addWidget(QLabel("👇 即将发往浏览器的底层质检脚本，请审阅："))
+        lay.addWidget(QLabel("<b>👇 即将发往浏览器的底层动体验收质检脚本，请审阅：</b>"))
         
         edit_js = QTextEdit()
         edit_js.setPlainText(js_code.strip())
         edit_js.setStyleSheet("font-family: Consolas; background: #2b2b2b; color: #a9b7c6; font-size: 14px; padding: 10px;")
         lay.addWidget(edit_js)
         
-        btn_run = QPushButton("🚀 立即注入网页并执行质检")
+        btn_run = QPushButton("🚀 立即在浏览器中执行此质检脚本")
         btn_run.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 12px; font-size: 14px;")
         btn_run.clicked.connect(lambda: [self.worker.cmd_queue.put(("EXECUTE_TEST_JS", edit_js.toPlainText())), dlg.accept()])
         lay.addWidget(btn_run)
