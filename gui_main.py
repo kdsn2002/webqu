@@ -652,17 +652,16 @@ class WebTiquConsole(QMainWindow):
         for i in range(self.table_verify.rowCount()):
             if self.table_verify.item(i, 0).checkState() == Qt.CheckState.Checked:
                 checked_ids.append(self.table_verify.item(i, 2).data(Qt.ItemDataRole.UserRole))
-                
+
         if not checked_ids: return QMessageBox.warning(self, "未勾选", "请先在下方列表中勾选 ☑ 要提炼的控件！")
-        
+
         tasks_to_process = [t for t in self.payload.tasks if t.id in checked_ids]
-        
+
         payload_list = []
         for task in tasks_to_process:
-            # 【终极对齐】：去掉 expected_op，只传角色名和粗抓生肉
             payload_list.append({
                 "task_id": task.id,
-                "role_name": task.role, 
+                "role_name": task.role,
                 "raw_evidence": {
                     "dom_snippets": [task.raw_html[:2500]],
                     "visible_text": [task.name] if task.name != "新控件" else [],
@@ -671,69 +670,110 @@ class WebTiquConsole(QMainWindow):
                     "candidate_selectors": [task.raw_path] if task.raw_path else []
                 }
             })
-        
-        system_prompt = """你现在是控件钥匙生成器，专门从粗糙、脏乱的 DOM 生肉中提炼出精准的控件定位器。不负责动作执行，也不负责写测试脚本。
-你将收到一个包含多个控件对象的 JSON 数组。
+
+        # 默认的系统提示词（由 QSettings 实现持久化，改动后自动保存）
+        default_prompt = """你现在是控件钥匙生成器。
 你的任务：
-遍历数组中的每一个对象，根据其 role_name 和粗糙的 raw_evidence，提炼出唯一的控件候选。
+根据我提供的 role_name 和 raw_evidence，
+返回一个可供本地 GUI 验收的控件候选。
 
 要求：
-1. 必须返回一个 JSON 数组，数组元素与输入数组一一对应。
-2. 只返回 JSON，绝对不要输出 markdown 标记（如 ```json），不要做任何口语解释。
-3. 必须原样回传 task_id 和 role_name。
-4. selector_type 只能是 css 或 xpath，优先提供最稳定、最不易随时间变动的选择器。
-5. normalized_selector 给出最终确定的主选择器。
-6. fallback_selectors 给出 1-2 个备选选择器数组，没有就返回空数组。
-7. confidence 用 0 到 1 的小数表示你对该选择器稳定性的信心。
-8. evidence 用一句话简短说明你为何选择这个定位器。
+1. 只返回 JSON，不要解释，不要 markdown。
+2. 必须原样回传 role_name。
+3. selector_type 只能是 css 或 xpath。
+4. normalized_selector 给主选择器。
+5. fallback_selectors 给备选选择器数组，没有就返回空数组。
+6. confidence 用 0 到 1 的小数。
+7. evidence 用一句简短理由。
+8. 不要复述 raw_evidence，不要输出多余字段。
 
-返回结构示例：
-[
-  {
-    "task_id": "原样回传的ID",
-    "role_name": "原样回传的角色名",
-    "selector_type": "css",
-    "normalized_selector": "button[data-testid='send']",
-    "fallback_selectors": ["button[aria-label='Send']"],
-    "confidence": 0.95,
-    "evidence": "使用了稳定的 data-testid 属性"
+输入如下：
+{
+  "role_name": "<角色名>",
+  "raw_evidence": {
+    "dom_snippets": [],
+    "visible_text": [],
+    "aria_hints": [],
+    "placeholder_hints": [],
+    "candidate_selectors": []
   }
-]"""
+}
+
+你必须返回：
+{
+  "role_name": "<原样回传>",
+  "selector_type": "<css|xpath>",
+  "normalized_selector": "<主选择器>",
+  "fallback_selectors": [],
+  "confidence": 0.0,
+  "evidence": "<简短理由>"
+}"""
+
+        # 读取本地缓存的提示词，如果没有则使用默认值
+        settings_store = QSettings("WebTiqu", "Console")
+        saved_prompt = settings_store.value("verify_system_prompt", default_prompt)
 
         payload_str = json.dumps(payload_list, indent=2, ensure_ascii=False)
-        
+
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"📡 批量提炼预览 (即将发送 {len(tasks_to_process)} 个控件证据)")
-        dlg.resize(750, 550)
+        dlg.setWindowTitle(f"📡 提炼请求透明控制台 ({len(tasks_to_process)} 个控件)")
+        dlg.resize(850, 700)
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("<b>👇 发往 DeepSeek 的 JSON 载荷协议 (已精简分离)，请确认：</b>"))
-        
-        edit = QTextEdit()
-        edit.setPlainText(payload_str)
-        edit.setStyleSheet("font-family: Consolas; background: #f5f5f5;")
-        lay.addWidget(edit)
-        
+
+        # 使用 QSplitter 实现上下拖拽布局
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
+        # 上半区：提示词编辑区
+        prompt_widget = QWidget()
+        prompt_lay = QVBoxLayout(prompt_widget)
+        prompt_lay.setContentsMargins(0, 0, 0, 0)
+        prompt_lay.addWidget(QLabel("<b>⚙️ DeepSeek 提炼提示词 (可随时修改，发送后自动保存为默认值)：</b>"))
+        edit_prompt = QTextEdit()
+        edit_prompt.setPlainText(saved_prompt)
+        edit_prompt.setStyleSheet("font-family: Consolas; background: #fffde7; font-size: 13px;")
+        prompt_lay.addWidget(edit_prompt)
+
+        # 下半区：生肉载荷展示区
+        payload_widget = QWidget()
+        payload_lay = QVBoxLayout(payload_widget)
+        payload_lay.setContentsMargins(0, 0, 0, 0)
+        payload_lay.addWidget(QLabel("<b>👇 发往 DeepSeek 的 JSON 生肉矩阵 (与上方提示词拼接发送)：</b>"))
+        edit_payload = QTextEdit()
+        edit_payload.setPlainText(payload_str)
+        edit_payload.setStyleSheet("font-family: Consolas; background: #f5f5f5; font-size: 13px;")
+        payload_lay.addWidget(edit_payload)
+
+        splitter.addWidget(prompt_widget)
+        splitter.addWidget(payload_widget)
+        splitter.setSizes([300, 400])
+        lay.addWidget(splitter)
+
+        # 底部按钮区
         btn_lay = QHBoxLayout()
-        btn_copy = QPushButton("📋 一键复制载荷")
-        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(edit.toPlainText()))
-        
-        btn_send = QPushButton("🚀 确认无误，发送批量提炼请求")
+        btn_copy = QPushButton("📋 一键复制完整请求 (提示词 + 载荷)")
+        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(f"【System Prompt】:\n{edit_prompt.toPlainText()}\n\n【User Payload】:\n{edit_payload.toPlainText()}"))
+
+        btn_send = QPushButton("🚀 确认无误，发送提炼请求")
         btn_send.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 10px;")
         btn_send.clicked.connect(dlg.accept)
-        
+
         btn_lay.addWidget(btn_copy)
         btn_lay.addWidget(btn_send)
         lay.addLayout(btn_lay)
-        
+
         if dlg.exec() != QDialog.DialogCode.Accepted:
-            return 
+            return
+
+        # 弹窗确认后，保存当前修改的提示词，持久化
+        final_prompt = edit_prompt.toPlainText().strip()
+        settings_store.setValue("verify_system_prompt", final_prompt)
 
         settings = self.db.load_api_settings()
         if not settings.get("api_key"): return QMessageBox.warning(self, "无 API Key", "请先配置 API！")
 
-        self.update_status(f"🤖 正在呼叫 DeepSeek 批量提炼 {len(tasks_to_process)} 个控件...", "purple")
-        
-        self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_prompt, payload_str)
+        self.update_status(f"🤖 正在呼叫 DeepSeek 提炼 {len(tasks_to_process)} 个控件...", "purple")
+
+        self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], final_prompt, payload_str)
         self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, "BATCH_PROCESS"))
         self.api_thread_verify.start()
 
