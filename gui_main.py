@@ -32,7 +32,8 @@ class HistoryDialog(QDialog):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.list_widget = QListWidget()
         for item in self.history_data:
-            self.list_widget.addItem(f"[{item['id']}] {item['time']}")
+            # 列表显示格式：[日期时间] 标题
+            self.list_widget.addItem(f"[{item['time']}] {item.get('title', 'AI请求')}")
         self.list_widget.currentRowChanged.connect(self.on_select)
         
         right_panel = QWidget()
@@ -47,7 +48,7 @@ class HistoryDialog(QDialog):
         
         splitter.addWidget(self.list_widget)
         splitter.addWidget(right_panel)
-        splitter.setSizes([200, 600])
+        splitter.setSizes([250, 550])
         layout.addWidget(splitter)
 
     def on_select(self, idx):
@@ -643,8 +644,10 @@ class WebTiquConsole(QMainWindow):
         user_p = f"要求：{prompt}\n\n输入验收成果库：\n{json.dumps([asdict(t) for t in tasks], ensure_ascii=False)}"
         
         self.update_status(f"🤖 呼叫 AI 进行终极加工...", "purple")
+        
+        req_title = f"最终加工生成代码 ({len(tasks)} 个控件)"
         self.api_thread = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], system_p, user_p)
-        self.api_thread.finished.connect(self.on_ai_final)
+        self.api_thread.finished.connect(lambda s, m, c: self.on_ai_final(s, m, c, req_title, user_p))
         self.api_thread.start()
 
     def call_verify_ai(self):
@@ -671,7 +674,6 @@ class WebTiquConsole(QMainWindow):
                 }
             })
 
-        # 默认的系统提示词（由 QSettings 实现持久化，改动后自动保存）
         default_prompt = """你现在是控件钥匙生成器。
 你的任务：
 根据我提供的 role_name 和 raw_evidence，
@@ -720,10 +722,8 @@ class WebTiquConsole(QMainWindow):
         dlg.resize(850, 700)
         lay = QVBoxLayout(dlg)
 
-        # 使用 QSplitter 实现上下拖拽布局
         splitter = QSplitter(Qt.Orientation.Vertical)
 
-        # 上半区：提示词编辑区
         prompt_widget = QWidget()
         prompt_lay = QVBoxLayout(prompt_widget)
         prompt_lay.setContentsMargins(0, 0, 0, 0)
@@ -748,7 +748,6 @@ class WebTiquConsole(QMainWindow):
         splitter.setSizes([300, 400])
         lay.addWidget(splitter)
 
-        # 底部按钮区
         btn_lay = QHBoxLayout()
         btn_copy = QPushButton("📋 一键复制完整请求 (提示词 + 载荷)")
         btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(f"【System Prompt】:\n{edit_prompt.toPlainText()}\n\n【User Payload】:\n{edit_payload.toPlainText()}"))
@@ -773,29 +772,37 @@ class WebTiquConsole(QMainWindow):
 
         self.update_status(f"🤖 正在呼叫 DeepSeek 提炼 {len(tasks_to_process)} 个控件...", "purple")
 
+        req_title = f"批量提炼 {len(tasks_to_process)} 个控件"
         self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], final_prompt, payload_str)
-        self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, "BATCH_PROCESS"))
+        # 通过 lambda 透传 req_title 和 payload_str 给回调函数
+        self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, "BATCH_PROCESS", req_title, payload_str))
         self.api_thread_verify.start()
 
-    def on_verify_ai_final(self, success, msg, content, task_id):
+    def on_verify_ai_final(self, success, msg, content, task_id, req_title, req_payload):
+        # 补全：正式将提炼结果落库保存
+        self.db.save_api_history(req_title, req_payload, content)
+        
         if success:
             try:
                 ai_result = json.loads(content)
                 for t in self.payload.tasks:
                     if t.id == task_id:
                         t.final_selector = ai_result.get("normalized_selector", "")
-                        t.note = json.dumps(ai_result, ensure_ascii=False) # 借用 note 存储完整的 AI 验收填装包
+                        t.note = json.dumps(ai_result, ensure_ascii=False)
                         break
                 self.db.save_payload(self.payload)
                 self.refresh_lists()
                 self.update_status("✅ 提炼成功！请点击测试进行透明验收", "green")
-                QMessageBox.information(self, "提炼成功", f"DeepSeek 协议返回内容：\n\n{content}")
+                QMessageBox.information(self, "提炼成功", f"DeepSeek 协议返回内容已入库！\n\n{content}")
             except Exception as e:
                 QMessageBox.warning(self, "JSON 解析失败", f"大模型未返回标准 JSON:\n{str(e)}\n\n原文：\n{content}")
         else:
             QMessageBox.critical(self, "AI 请求失败", msg)
 
-    def on_ai_final(self, success, msg, content):
+    def on_ai_final(self, success, msg, content, req_title, req_payload):
+        # 补全：正式将加工结果落库保存
+        self.db.save_api_history(req_title, req_payload, content)
+        
         if success:
             QApplication.clipboard().setText(content)
             self.update_status("✅ AI 终极加工成功！", "green")

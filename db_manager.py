@@ -61,8 +61,14 @@ class TaskDBManager:
         cursor.execute('''CREATE TABLE IF NOT EXISTS api_history 
                           (id INTEGER PRIMARY KEY AUTOINCREMENT, 
                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, 
+                           title TEXT,
                            request_payload TEXT, 
                            response_data TEXT)''')
+        # 兼容老数据库，自动追加 title 字段
+        try:
+            cursor.execute("ALTER TABLE api_history ADD COLUMN title TEXT DEFAULT 'AI提炼'")
+        except sqlite3.OperationalError:
+            pass
         conn.commit()
         conn.close()
 
@@ -149,17 +155,17 @@ class TaskDBManager:
         if row: return {"api_key": row[0], "base_url": row[1], "model_name": row[2]}
         return {"api_key": "", "base_url": "https://api.deepseek.com/v1", "model_name": "deepseek-chat"}
 
-    def save_api_history(self, req_data: str, resp_data: str):
+    def save_api_history(self, title: str, req_data: str, resp_data: str):
         conn = sqlite3.connect(self.db_name)
         cursor = conn.cursor()
-        cursor.execute('INSERT INTO api_history (request_payload, response_data) VALUES (?, ?)', (req_data, resp_data))
+        cursor.execute('INSERT INTO api_history (title, request_payload, response_data) VALUES (?, ?, ?)', (title, req_data, resp_data))
         conn.commit()
         conn.close()
 
     def get_api_history(self) -> list:
         conn = sqlite3.connect(self.db_name)
         cursor = conn.cursor()
-        cursor.execute('SELECT id, created_at, response_data FROM api_history ORDER BY id DESC LIMIT 50')
-        rows = [{"id": r[0], "time": r[1], "result": r[2]} for r in cursor.fetchall()]
+        cursor.execute('SELECT id, created_at, title, response_data FROM api_history ORDER BY id DESC LIMIT 50')
+        rows = [{"id": r[0], "time": r[1], "title": r[2] if r[2] else "AI请求", "result": r[3]} for r in cursor.fetchall()]
         conn.close()
         return rows
