@@ -788,6 +788,26 @@ class WebTiquConsole(QMainWindow):
         # 正式将提炼结果落库保存
         self.db.save_api_history(req_title, req_payload, content)
         
+        # 内嵌的弹窗生成器，用于替代不可复制的 QMessageBox
+        def show_dialog(title, text_content, is_error=False):
+            dlg = QDialog(self)
+            dlg.setWindowTitle(title)
+            dlg.resize(750, 500)
+            lay = QVBoxLayout(dlg)
+            if is_error:
+                lbl = QLabel("<b>⚠️ 出现异常或解析失败，请查看底层日志：</b>")
+                lbl.setStyleSheet("color: red; font-size: 14px;")
+                lay.addWidget(lbl)
+            edit = QTextEdit()
+            edit.setPlainText(text_content)
+            edit.setStyleSheet("font-family: Consolas; background: #f5f5f5; font-size: 13px; padding: 5px;")
+            lay.addWidget(edit)
+            btn_copy = QPushButton("📋 一键复制全部内容")
+            btn_copy.setStyleSheet("background-color: #e3f2fd; font-weight: bold; padding: 10px;")
+            btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(edit.toPlainText()))
+            lay.addWidget(btn_copy)
+            dlg.exec()
+
         if success:
             try:
                 # 强力清洗：去掉大模型自作聪明的 markdown 外壳
@@ -825,31 +845,29 @@ class WebTiquConsole(QMainWindow):
                             t.final_selector = ai_res.get("normalized_selector", "")
                             t.note = json.dumps(ai_res, ensure_ascii=False)
                             updated_count += 1
-                            match_log.append(f"✅ 已装填: {t.name}")
+                            match_log.append(f"✅ 已成功映射到本地控件: {t.name}")
                             found = True
                             break
                             
                     if not found:
-                         match_log.append(f"❌ 未匹配到目标: {target_source or target_id}")
+                         match_log.append(f"❌ 未能映射到任何控件: {target_source or target_id} (提示: 检查提示词是否要求回传 task_id)")
                             
                 self.db.save_payload(self.payload)
                 self.refresh_lists()
                 
                 self.update_status(f"✅ 提炼成功！已装填 {updated_count} 个控件", "green")
                 
-                # 弹出更详尽的装填报告，支持滚动查看
-                report = f"<b>批量提炼结果装填报告：</b><br>{'<br>'.join(match_log)}<br><br><b>原始清洗后 JSON：</b><pre>{clean_content}</pre>"
-                msg_box = QMessageBox(self)
-                msg_box.setWindowTitle(f"提炼完成 - 装填了 {updated_count} 个")
-                msg_box.setTextFormat(Qt.TextFormat.RichText)
-                msg_box.setText(report)
-                msg_box.exec()
+                # 弹出更详尽且可复制的装填报告
+                report = f"批量提炼结果装填报告：\n" + "\n".join(match_log) + f"\n\n==========================\n原始清洗后 JSON：\n{clean_content}"
+                show_dialog(f"提炼完成 - 装填了 {updated_count} 个", report)
                 
             except Exception as e:
-                self.update_status("❌ JSON 解析解析失败", "red")
-                QMessageBox.warning(self, "数据解析异常", f"大模型未返回标准 JSON:\n{str(e)}\n\n原文：\n{content}")
+                self.update_status("❌ JSON 解析失败", "red")
+                err_msg = f"大模型未返回标准 JSON:\n异常信息: {str(e)}\n\n原文：\n{content}"
+                show_dialog("数据解析异常", err_msg, is_error=True)
         else:
-            QMessageBox.critical(self, "AI 请求失败", msg)
+            self.update_status("❌ API 请求网络异常", "red")
+            show_dialog("AI 请求失败", msg, is_error=True)
 
     def on_ai_final(self, success, msg, content, req_title, req_payload):
         # 补全：正式将加工结果落库保存
