@@ -662,8 +662,10 @@ class WebTiquConsole(QMainWindow):
 
         payload_list = []
         for task in tasks_to_process:
+            # 严格贯彻新协议：加入 source_name 和 task_id 区分任务
             payload_list.append({
                 "task_id": task.id,
+                "source_name": task.name,
                 "role_name": task.role,
                 "raw_evidence": {
                     "dom_snippets": [task.raw_html[:2500]],
@@ -674,44 +676,51 @@ class WebTiquConsole(QMainWindow):
                 }
             })
 
+        # 终极系统提示词，支持单体和批量数组自适应，强制回传锚点
         default_prompt = """你现在是控件钥匙生成器。
+
 你的任务：
-根据我提供的 role_name 和 raw_evidence，
-返回一个可供本地 GUI 验收的控件候选。
+根据我提供的一个或多个任务中的 task_id、source_name、role_name 和 raw_evidence，
+为每个任务返回一个可供本地 GUI 验收的控件候选。
 
 要求：
 1. 只返回 JSON，不要解释，不要 markdown。
-2. 必须原样回传 role_name。
-3. selector_type 只能是 css 或 xpath。
-4. normalized_selector 给主选择器。
-5. fallback_selectors 给备选选择器数组，没有就返回空数组。
-6. confidence 用 0 到 1 的小数。
-7. evidence 用一句简短理由。
-8. 不要复述 raw_evidence，不要输出多余字段。
+2. 如果输入是数组，你必须返回等长数组；不要丢任务，不要合并任务。
+3. 每个结果必须原样回传 task_id、source_name 和 role_name。
+4. selector_type 只能是 css 或 xpath。
+5. normalized_selector 给主选择器。
+6. fallback_selectors 给备选选择器数组，没有就返回空数组。
+7. confidence 用 0 到 1 的小数。
+8. evidence 用一句简短理由。
+9. 不要复述 raw_evidence，不要输出多余字段。
+10. 如果证据较粗糙，也要尽量给出最可能的候选，不要因为输入不完美而拒绝。
 
-输入如下：
+如果输入是单个对象，返回单个对象：
 {
-  "role_name": "<角色名>",
-  "raw_evidence": {
-    "dom_snippets": [],
-    "visible_text": [],
-    "aria_hints": [],
-    "placeholder_hints": [],
-    "candidate_selectors": []
-  }
-}
-
-你必须返回：
-{
+  "task_id": "<原样回传>",
+  "source_name": "<原样回传>",
   "role_name": "<原样回传>",
   "selector_type": "<css|xpath>",
   "normalized_selector": "<主选择器>",
   "fallback_selectors": [],
   "confidence": 0.0,
   "evidence": "<简短理由>"
-}"""
+}
 
-        # 读取本地缓存的提示词，如果没有则使用默认值
+如果输入是数组，返回数组：
+[
+  {
+    "task_id": "<原样回传>",
+    "source_name": "<原样回传>",
+    "role_name": "<原样回传>",
+    "selector_type": "<css|xpath>",
+    "normalized_selector": "<主选择器>",
+    "fallback_selectors": [],
+    "confidence": 0.0,
+    "evidence": "<简短理由>"
+  }
+]"""
+
         settings_store = QSettings("WebTiqu", "Console")
         saved_prompt = settings_store.value("verify_system_prompt", default_prompt)
 
@@ -733,7 +742,6 @@ class WebTiquConsole(QMainWindow):
         edit_prompt.setStyleSheet("font-family: Consolas; background: #fffde7; font-size: 13px;")
         prompt_lay.addWidget(edit_prompt)
 
-        # 下半区：生肉载荷展示区
         payload_widget = QWidget()
         payload_lay = QVBoxLayout(payload_widget)
         payload_lay.setContentsMargins(0, 0, 0, 0)
@@ -763,7 +771,6 @@ class WebTiquConsole(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        # 弹窗确认后，保存当前修改的提示词，持久化
         final_prompt = edit_prompt.toPlainText().strip()
         settings_store.setValue("verify_system_prompt", final_prompt)
 
@@ -774,30 +781,27 @@ class WebTiquConsole(QMainWindow):
 
         req_title = f"批量提炼 {len(tasks_to_process)} 个控件"
         self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], final_prompt, payload_str)
-        # 通过 lambda 透传 req_title 和 payload_str 给回调函数
         self.api_thread_verify.finished.connect(lambda s, m, c: self.on_verify_ai_final(s, m, c, "BATCH_PROCESS", req_title, payload_str))
         self.api_thread_verify.start()
 
     def on_verify_ai_final(self, success, msg, content, task_id, req_title, req_payload):
-        # 补全：正式将提炼结果落库保存
         self.db.save_api_history(req_title, req_payload, content)
         
         if success:
             try:
                 ai_results = json.loads(content)
-                # 兼容大模型返回的是单个字典还是数组
+                # 兼容大模型返回单体对象或数组的情况
                 if isinstance(ai_results, dict):
                     ai_results = [ai_results]
                     
                 updated_count = 0
                 for ai_res in ai_results:
-                    # 从 AI 返回的协议中精准提取 task_id 进行映射绑定
                     target_id = ai_res.get("task_id")
-                    if not target_id and task_id != "BATCH_PROCESS":
-                        target_id = task_id
-                        
+                    target_source = ai_res.get("source_name")
+                    
+                    # 优先使用 task_id 绑定，降级使用 source_name 绑定
                     for t in self.payload.tasks:
-                        if t.id == target_id:
+                        if (target_id and t.id == target_id) or (not target_id and target_source and t.name == target_source) or (not target_id and not target_source and t.id == task_id):
                             t.final_selector = ai_res.get("normalized_selector", "")
                             t.note = json.dumps(ai_res, ensure_ascii=False)
                             updated_count += 1
