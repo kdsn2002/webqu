@@ -144,8 +144,6 @@ class PlaywrightWorker(QThread):
                                 except: pass
                             parts = t.split("|", 2)
                             self.element_captured.emit(parts[1], parts[2])
-                        elif t.startswith("TEST_SUCCESS|"): self.test_result.emit(True, f"找到 {t.split('|')[1]} 个元素")
-                        elif t.startswith("TEST_FAIL|"): self.test_result.emit(False, t.split('|')[1])
 
                     self.page.on("console", handle_console)
                     
@@ -177,9 +175,30 @@ class PlaywrightWorker(QThread):
                                     self.page_connected.emit(f"【{self.page.title()[:20]}】{self.page.url[:40]}...")
                                     self.status_updated.emit(f"✅ 成功接管新页面", "green")
                                     
+                            elif act == "EXECUTE_TEST_JS":
+                                # 【极度关键】：直接执行并同步获取 JS 的 return 值，瞬间出报告！
+                                try:
+                                    res = self.page.evaluate(cmd[1])
+                                    if isinstance(res, dict):
+                                        success = res.get("success", False)
+                                        details = res.get("details", {})
+                                        self.test_result.emit(success, json.dumps(details, indent=2, ensure_ascii=False))
+                                    else:
+                                        self.test_result.emit(False, f"未知返回结构: {res}")
+                                except Exception as inner_e:
+                                    self.status_updated.emit("执行测试脚本失败 (点击查看)", "red")
+                                    self.error_logged.emit(traceback.format_exc())
+                                    self.test_result.emit(False, f"注入页面执行时发生底层异常:\n{str(inner_e)}")
+                                    
                             elif act == "TEST_SELECTOR":
+                                # 遗留兼容通道
                                 sel = cmd[1].replace("'", "\\'")
-                                self.page.evaluate(f"document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); console.log('TEST_SUCCESS|'+els.length)}}")
+                                js_code = f"(() => {{ document.querySelectorAll('.highlight').forEach(e=>e.classList.remove('highlight')); let els=document.querySelectorAll('{sel}'); if(els.length){{els[0].scrollIntoView(); els.forEach(e=>e.style.outline='5px solid green'); return true;}} return false; }})();"
+                                try:
+                                    if self.page.evaluate(js_code): self.test_result.emit(True, "✅ 定位成功")
+                                    else: self.test_result.emit(False, "❌ 定位失败")
+                                except Exception as e:
+                                    self.test_result.emit(False, str(e))
                             
                             elif act == "TOGGLE_PICK":
                                 is_active = "true" if cmd[1] else "false"
@@ -354,11 +373,11 @@ class WebTiquConsole(QMainWindow):
 
     def on_test_result(self, success, msg):
         if success:
-            self.update_status("验收测试跑通！", "green")
-            QMessageBox.information(self, "📊 验收指标报告", f"✅ 节点命中成功！\n\n验收结果对象矩阵：\n{msg}")
+            self.update_status("✅ 动体验收通过", "green")
+            QMessageBox.information(self, "📊 动体验收判定报告", f"🟢 目标控件已命中，质检探测完成！\n\n多维验收结果明细：\n{msg}")
         else:
-            self.update_status(f"验收失败", "red")
-            QMessageBox.warning(self, "❌ 验收失败", f"反馈信息：\n{msg}")
+            self.update_status("❌ 动体验收失败", "red")
+            QMessageBox.warning(self, "⚠️ 动体验收失败", f"🔴 目标控件未命中，或质检脚本执行出错：\n\n反馈明细：\n{msg}")
 
     def init_ui(self):
         container = QWidget(); self.setCentralWidget(container)
@@ -944,7 +963,6 @@ class WebTiquConsole(QMainWindow):
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
         
-        # 1. 解析 AI 提取的专属钥匙数据
         ai_data = {}
         try: ai_data = json.loads(ai_json_str)
         except: pass
@@ -953,7 +971,6 @@ class WebTiquConsole(QMainWindow):
         sel_type = ai_data.get("selector_type", "")
         conf = float(ai_data.get("confidence", 1.0))
         
-        # 2. 落实 GPT 的建议：Selector 静态质量判定规则 v1
         warnings = []
         if sel_type == "xpath" and sel.startswith("/") and len(sel.split('/')) > 6:
             warnings.append("🧨 <b>【高危/脆性】</b> 绝对 XPath 路径过长！页面稍有变动就会失效，强烈建议打回！")
@@ -964,61 +981,61 @@ class WebTiquConsole(QMainWindow):
             
         static_report = "<br>".join(warnings) if warnings else "🟢 <b>【静态质检通过】</b> 选择器格式看似健康稳定。"
 
-        # 3. 解析本地 GUI 设定的多选验证项
         checks = t.verify_mode.split(',') if t.verify_mode else ["exists"]
         
-        # 兼容多选的增强版 JS 透明测试器
-        js_code = f"""
-document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
-    e.classList.remove('webtiqu-highlight');
-    e.style.outline = '';
-    e.style.backgroundColor = '';
-}});
-
-let sel = `{sel}`;
-let sel_type = '{sel_type}';
-let checks = {json.dumps(checks)};
-let els = [];
-
-try {{
-    if (sel_type === 'xpath' || sel.startsWith('/') || sel.startsWith('(')) {{
-        let nodes = document.evaluate(sel, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-        for (let i = 0; i < nodes.snapshotLength; i++) els.push(nodes.snapshotItem(i));
-    }} else {{
-        els = Array.from(document.querySelectorAll(sel));
-    }}
-}} catch(e) {{
-    console.log('TEST_FAIL|选择器语法错误: ' + e.message);
-}}
-
-let result = {{}};
-checks.forEach(c => result[c] = false);
-
-if(els.length > 0) {{
-    let el = els[0];
-    if (checks.includes("exists")) result.exists = true;
-    
-    let rect = el.getBoundingClientRect();
-    let style = window.getComputedStyle(el);
-    let is_visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
-    
-    if (checks.includes("visible")) result.visible = is_visible;
-    if (checks.includes("clickable")) result.clickable = is_visible && !el.disabled && style.pointerEvents !== 'none';
-    if (checks.includes("editable")) result.editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
-    if (checks.includes("text_readable")) result.text_readable = (el.innerText || el.textContent || el.value) ? true : false;
-    
-    els.forEach(e => {{
-        e.classList.add('webtiqu-highlight');
-        e.style.outline = '5px solid green';
-        e.style.backgroundColor = 'rgba(0, 255, 0, 0.2)';
+        # 核心改造：放弃靠 console.log 传信，改为直接 return JS 对象，实现瞬间反馈！
+        js_code = f"""(() => {{
+    document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
+        e.classList.remove('webtiqu-highlight');
+        e.style.outline = '';
+        e.style.backgroundColor = '';
     }});
-    el.scrollIntoView({{behavior: "smooth", block: "center"}});
-    console.log('TEST_SUCCESS|\\n' + JSON.stringify(result, null, 2));
-}} else {{
-    result.error = "未在页面找到匹配的节点";
-    console.log('TEST_FAIL|\\n' + JSON.stringify(result, null, 2));
-}}
-"""
+
+    let sel = `{sel}`;
+    let sel_type = '{sel_type}';
+    let checks = {json.dumps(checks)};
+    let els = [];
+
+    try {{
+        if (sel_type === 'xpath' || sel.startsWith('/') || sel.startsWith('(')) {{
+            let nodes = document.evaluate(sel, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+            for (let i = 0; i < nodes.snapshotLength; i++) els.push(nodes.snapshotItem(i));
+        }} else {{
+            els = Array.from(document.querySelectorAll(sel));
+        }}
+    }} catch(e) {{
+        return {{ success: false, details: {{ error: '选择器语法错误: ' + e.message }} }};
+    }}
+
+    let result = {{}};
+    checks.forEach(c => result[c] = false);
+
+    if(els.length > 0) {{
+        let el = els[0];
+        if (checks.includes("exists")) result.exists = true;
+        
+        let rect = el.getBoundingClientRect();
+        let style = window.getComputedStyle(el);
+        let is_visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
+        
+        if (checks.includes("visible")) result.visible = is_visible;
+        if (checks.includes("clickable")) result.clickable = is_visible && !el.disabled && style.pointerEvents !== 'none';
+        if (checks.includes("editable")) result.editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+        if (checks.includes("text_readable")) result.text_readable = (el.innerText || el.textContent || el.value) ? true : false;
+        
+        els.forEach(e => {{
+            e.classList.add('webtiqu-highlight');
+            e.style.outline = '5px solid green';
+            e.style.backgroundColor = 'rgba(0, 255, 0, 0.2)';
+        }});
+        try {{ el.scrollIntoView({{behavior: "smooth", block: "center"}}); }} catch(e){{}}
+        
+        return {{ success: true, details: result }};
+    }} else {{
+        result.error = "未在当前页面找到匹配的节点";
+        return {{ success: false, details: result }};
+    }}
+}})();"""
         dlg = QDialog(self)
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
         dlg.resize(850, 750)
