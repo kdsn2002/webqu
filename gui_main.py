@@ -784,16 +784,29 @@ class WebTiquConsole(QMainWindow):
         
         if success:
             try:
-                ai_result = json.loads(content)
-                for t in self.payload.tasks:
-                    if t.id == task_id:
-                        t.final_selector = ai_result.get("normalized_selector", "")
-                        t.note = json.dumps(ai_result, ensure_ascii=False)
-                        break
+                ai_results = json.loads(content)
+                # 兼容大模型返回的是单个字典还是数组
+                if isinstance(ai_results, dict):
+                    ai_results = [ai_results]
+                    
+                updated_count = 0
+                for ai_res in ai_results:
+                    # 从 AI 返回的协议中精准提取 task_id 进行映射绑定
+                    target_id = ai_res.get("task_id")
+                    if not target_id and task_id != "BATCH_PROCESS":
+                        target_id = task_id
+                        
+                    for t in self.payload.tasks:
+                        if t.id == target_id:
+                            t.final_selector = ai_res.get("normalized_selector", "")
+                            t.note = json.dumps(ai_res, ensure_ascii=False)
+                            updated_count += 1
+                            break
+                            
                 self.db.save_payload(self.payload)
                 self.refresh_lists()
-                self.update_status("✅ 提炼成功！请点击测试进行透明验收", "green")
-                QMessageBox.information(self, "提炼成功", f"DeepSeek 协议返回内容已入库！\n\n{content}")
+                self.update_status(f"✅ 提炼成功！已装填 {updated_count} 个控件", "green")
+                QMessageBox.information(self, "提炼成功", f"DeepSeek 协议返回内容已入库，成功解析并装填了 {updated_count} 个控件的钥匙！\n\n{content}")
             except Exception as e:
                 QMessageBox.warning(self, "JSON 解析失败", f"大模型未返回标准 JSON:\n{str(e)}\n\n原文：\n{content}")
         else:
