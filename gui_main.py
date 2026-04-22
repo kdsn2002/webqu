@@ -949,16 +949,12 @@ class WebTiquConsole(QMainWindow):
             self.worker.cmd_queue.put(("BIND_PAGE", idx))
 
     def test_captured_node(self, tid):
-        from PyQt6.QtWidgets import (QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, 
-                                     QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, 
-                                     QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, 
-                                     QDialog, QMessageBox, QApplication, QProgressDialog)
+        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QProgressDialog, QCheckBox
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
         import json, time, html, re
         
         t = next((x for x in self.payload.tasks if x.id == tid), None)
-        
         ai_json_str = t.note if t.note and (t.note.startswith('{') or t.note.startswith('[')) else "{}"
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
@@ -966,10 +962,8 @@ class WebTiquConsole(QMainWindow):
         ai_data = {}
         try: 
             parsed = json.loads(ai_json_str)
-            if isinstance(parsed, list) and len(parsed) > 0:
-                ai_data = parsed[0]
-            elif isinstance(parsed, dict):
-                ai_data = parsed
+            if isinstance(parsed, list) and len(parsed) > 0: ai_data = parsed[0]
+            elif isinstance(parsed, dict): ai_data = parsed
         except: pass
         
         state = {
@@ -984,6 +978,19 @@ class WebTiquConsole(QMainWindow):
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
         dlg.resize(1200, 850)
         lay = QVBoxLayout(dlg)
+        
+        # 0. 增加窗口置顶控制
+        top_bar = QHBoxLayout()
+        chk_top = QCheckBox("📌 验收窗体始终置顶")
+        chk_top.setChecked(False)
+        def toggle_topmost(s):
+            if s: dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            else: dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            dlg.show()
+        chk_top.stateChanged.connect(toggle_topmost)
+        top_bar.addWidget(chk_top)
+        top_bar.addStretch()
+        lay.addLayout(top_bar)
         
         raw_info = {"task_name": t.name, "raw_path": t.raw_path, "raw_html": t.raw_html[:1500] if t.raw_html else ""}
         
@@ -1120,12 +1127,10 @@ class WebTiquConsole(QMainWindow):
             state["ai_data"] = new_data
             state["sel"] = new_data.get("normalized_selector", fallback_sel)
             state["sel_type"] = new_data.get("selector_type", "")
-            
             row = table_modes.currentRow()
             if row >= 0:
                 en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
                 edit_js.setPlainText(get_js(en))
-                
             for i in range(table_modes.rowCount()):
                 table_modes.item(i, 1).setText("待测")
                 table_modes.item(i, 1).setForeground(QBrush(QColor("black")))
@@ -1202,7 +1207,6 @@ class WebTiquConsole(QMainWindow):
         gb_dyn = QGroupBox("🎯 动态质检与日志区")
         lay_dyn = QHBoxLayout(gb_dyn)
         
-        # --- 左侧面板：表格 + 按钮 + 实时日志 ---
         left_pane = QWidget()
         lay_left = QVBoxLayout(left_pane)
         lay_left.setContentsMargins(0, 0, 0, 0)
@@ -1245,7 +1249,6 @@ class WebTiquConsole(QMainWindow):
         btn_lay_action.addWidget(btn_copy_all)
         lay_left.addLayout(btn_lay_action)
         
-        # 将日志区嵌入左侧下方
         gb_log = QGroupBox("🖥️ 实时运行日志")
         lay_log = QVBoxLayout(gb_log)
         lay_log.setContentsMargins(2, 5, 2, 2)
@@ -1254,7 +1257,6 @@ class WebTiquConsole(QMainWindow):
         log_panel.setStyleSheet("font-family: Consolas; background: #000; color: #0f0; font-size: 13px;")
         lay_log.addWidget(log_panel)
         
-        # 【修复】：重新加入复制日志和清空日志的水平布局
         btn_lay_log = QHBoxLayout()
         btn_cpy_log = QPushButton("📋 复制日志")
         btn_cpy_log.clicked.connect(lambda: QApplication.clipboard().setText(log_panel.toPlainText()))
@@ -1266,7 +1268,6 @@ class WebTiquConsole(QMainWindow):
         
         lay_left.addWidget(gb_log, stretch=3)
         
-        # --- 右侧面板：专属探测脚本 ---
         right_pane = QWidget()
         lay_right = QVBoxLayout(right_pane)
         lay_right.setContentsMargins(0, 0, 0, 0)
@@ -1288,51 +1289,62 @@ class WebTiquConsole(QMainWindow):
         lay_dyn.addWidget(right_pane, stretch=5)
         lay.addWidget(gb_dyn, stretch=4)
 
-        # 3. 网页连接工具栏 (移至最底部)
+        # 3. 网页连接工具栏
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
         
-        combo_pages = QComboBox()
         from PyQt6.QtWidgets import QSizePolicy
+        combo_pages = QComboBox()
         combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         
         def refresh_pages_ui():
             combo_pages.clear()
             if hasattr(self, 'available_pages') and self.available_pages:
                 for i, pg in enumerate(self.available_pages):
-                    try: combo_pages.addItem(f"[{i}] {pg.title()[:30]}... - {pg.url[:40]}", i)
+                    try: 
+                        if isinstance(pg, dict):
+                            title = pg.get('title', '未知网页')
+                            url = pg.get('url', '')
+                        else:
+                            title = pg.title() if callable(getattr(pg, 'title', None)) else getattr(pg, 'title', '未知网页')
+                            url = getattr(pg, 'url', '')
+                        combo_pages.addItem(f"[{i}] {str(title)[:30]}... - {str(url)[:40]}", i)
                     except: pass
                 combo_pages.setEnabled(True)
             else:
-                combo_pages.addItem("❌ 网页列表为空，请检查浏览器")
+                combo_pages.addItem("❌ 未获取到网页，请检查 9222 端口")
                 combo_pages.setEnabled(True)
 
+        self._is_refreshing = False
         def trigger_refresh_with_progress():
+            if getattr(self, '_is_refreshing', False): return
+            self._is_refreshing = True
+            
             combo_pages.clear()
             combo_pages.addItem("⏳ 正在获取网页列表...")
             combo_pages.setEnabled(False)
             
-            # 【修复】：弹出阻断式的进度窗，强行等待异步抓取结果返回
-            pdlg = QProgressDialog("正在连接 Playwright 获取当前浏览器页面列表...\n(如果一直卡住，请检查 Chrome 9222 端口是否启动)", "取消", 0, 0, dlg)
-            pdlg.setWindowTitle("刷新网页列表")
+            pdlg = QProgressDialog("正在通过 9222 端口获取浏览器页面列表...", None, 0, 0, dlg)
+            pdlg.setWindowTitle("刷新网页列表进度")
             pdlg.setWindowModality(Qt.WindowModality.WindowModal)
-            pdlg.setCancelButton(None)
+            pdlg.setMinimumDuration(0)
             pdlg.show()
 
-            self.available_pages = [] # 清空旧数据
+            self.available_pages = []
             self.worker.cmd_queue.put(("LIST_PAGES", ""))
 
             def check_pages_progress():
                 if hasattr(self, 'available_pages') and len(self.available_pages) > 0:
+                    self._is_refreshing = False
                     pdlg.accept()
                     refresh_pages_ui()
                 else:
                     check_pages_progress.attempts += 1
-                    if check_pages_progress.attempts > 20: # 最多等 4 秒
+                    if check_pages_progress.attempts > 15: # 3秒超时
+                        self._is_refreshing = False
                         pdlg.accept()
                         refresh_pages_ui()
-                        QMessageBox.warning(dlg, "获取超时", "获取网页列表超时！\n请确保你的目标 Chrome 浏览器已带有 --remote-debugging-port=9222 参数启动。")
                     else:
                         QTimer.singleShot(200, check_pages_progress)
 
@@ -1351,7 +1363,6 @@ class WebTiquConsole(QMainWindow):
         lay_web.addWidget(btn_bind)
         lay.addWidget(gb_web)
 
-        # 打开面板时自动触发带进度条的安全刷新
         QTimer.singleShot(100, trigger_refresh_with_progress)
 
         def execute_test():
