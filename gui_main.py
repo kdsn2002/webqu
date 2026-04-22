@@ -962,7 +962,7 @@ class WebTiquConsole(QMainWindow):
             self.worker.cmd_queue.put(("BIND_PAGE", idx))
 
     def test_captured_node(self, tid):
-        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication
+        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QSizePolicy
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
         import json, time, html
@@ -981,38 +981,14 @@ class WebTiquConsole(QMainWindow):
             "sel_type": ai_data.get("selector_type", ""),
             "ai_data": ai_data
         }
+        
+        # 【核心优化】：精准追踪每一项的最新测试快照，摒弃臃肿的全局日志
+        test_snapshots = {}
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
         dlg.resize(1150, 850)
         lay = QVBoxLayout(dlg)
-        
-        # 1. 网页连接工具栏
-        gb_web = QGroupBox("🌐 目标网页连接与接管")
-        lay_web = QHBoxLayout(gb_web)
-        lay_web.addWidget(QLabel("当前可用网页："))
-        combo_pages = QComboBox()
-        from PyQt6.QtWidgets import QSizePolicy
-        combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        
-        def refresh_pages():
-            combo_pages.clear()
-            if hasattr(self, 'available_pages'):
-                for i, pg in enumerate(self.available_pages):
-                    try: combo_pages.addItem(f"[{i}] {pg.title()[:30]}... - {pg.url[:40]}", i)
-                    except: pass
-        refresh_pages()
-        
-        btn_refresh = QPushButton("🔄 刷新网页列表")
-        btn_refresh.clicked.connect(lambda: [self.worker.cmd_queue.put(("LIST_PAGES", "")), QTimer.singleShot(500, refresh_pages)])
-        btn_bind = QPushButton("🔗 接管并置前")
-        btn_bind.setStyleSheet("background-color: #bbdefb; font-weight: bold;")
-        btn_bind.clicked.connect(lambda: self.worker.cmd_queue.put(("BIND_PAGE", combo_pages.currentData())) if combo_pages.currentData() is not None else None)
-        
-        lay_web.addWidget(combo_pages)
-        lay_web.addWidget(btn_refresh)
-        lay_web.addWidget(btn_bind)
-        lay.addWidget(gb_web)
         
         raw_info = {"task_name": t.name, "raw_path": t.raw_path, "raw_html": t.raw_html[:1500] if t.raw_html else ""}
         
@@ -1109,8 +1085,10 @@ class WebTiquConsole(QMainWindow):
                 table_modes.item(i, 1).setText("待测")
                 table_modes.item(i, 1).setForeground(QBrush(QColor("black")))
                 table_modes.item(i, 2).setCheckState(Qt.CheckState.Unchecked)
+            # 加载新钥匙时，清空历史快照，防止污染下一轮验收
+            test_snapshots.clear()
 
-        # 2. 顶部操作区
+        # 1. 顶部操作区
         gb_ctx = QGroupBox("📦 节点数据与历史操作")
         lay_ctx = QHBoxLayout(gb_ctx)
         btn_cpy_raw = QPushButton("📋 复制原始证据")
@@ -1135,7 +1113,6 @@ class WebTiquConsole(QMainWindow):
             for r in all_hist:
                 try:
                     clean_res = r['result'].strip()
-                    # 安全洗壳，避免系统级解析截断
                     if clean_res.startswith(tick_mark):
                         lines = clean_res.split('\n')
                         if len(lines) > 1 and lines[0].startswith(tick_mark): lines = lines[1:]
@@ -1173,7 +1150,7 @@ class WebTiquConsole(QMainWindow):
         lay_ctx.addWidget(btn_history)
         lay.addWidget(gb_ctx)
         
-        # 3. 动态质检区
+        # 2. 动态质检区
         gb_dyn = QGroupBox("🎯 动态质检区")
         lay_dyn = QHBoxLayout(gb_dyn)
         
@@ -1235,7 +1212,7 @@ class WebTiquConsole(QMainWindow):
         lay_dyn.addWidget(right_pane, stretch=6)
         lay.addWidget(gb_dyn, stretch=3)
         
-        # 4. 实时运行日志区
+        # 3. 实时运行日志区
         gb_log = QGroupBox("🖥️ 实时运行日志")
         lay_log = QVBoxLayout(gb_log)
         log_panel = QTextEdit()
@@ -1253,6 +1230,33 @@ class WebTiquConsole(QMainWindow):
         lay_log.addLayout(btn_lay_log)
         lay.addWidget(gb_log, stretch=2)
 
+        # 4. 网页连接工具栏 (应要求移至底部)
+        gb_web = QGroupBox("🌐 目标网页连接与接管")
+        lay_web = QHBoxLayout(gb_web)
+        lay_web.addWidget(QLabel("当前可用网页："))
+        combo_pages = QComboBox()
+        combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        
+        def refresh_pages():
+            combo_pages.clear()
+            if hasattr(self, 'available_pages'):
+                for i, pg in enumerate(self.available_pages):
+                    try: combo_pages.addItem(f"[{i}] {pg.title()[:30]}... - {pg.url[:40]}", i)
+                    except: pass
+        refresh_pages()
+        
+        btn_refresh = QPushButton("🔄 刷新网页列表")
+        btn_refresh.clicked.connect(lambda: [self.worker.cmd_queue.put(("LIST_PAGES", "")), QTimer.singleShot(500, refresh_pages)])
+        btn_bind = QPushButton("🔗 接管并置前")
+        btn_bind.setStyleSheet("background-color: #bbdefb; font-weight: bold;")
+        btn_bind.clicked.connect(lambda: self.worker.cmd_queue.put(("BIND_PAGE", combo_pages.currentData())) if combo_pages.currentData() is not None else None)
+        
+        lay_web.addWidget(combo_pages)
+        lay_web.addWidget(btn_refresh)
+        lay_web.addWidget(btn_bind)
+        lay.addWidget(gb_web)
+
+        # 执行逻辑
         def execute_test():
             js_script = edit_js.toPlainText()
             row = table_modes.currentRow()
@@ -1283,6 +1287,7 @@ class WebTiquConsole(QMainWindow):
                 res = json.loads(msg)
                 c_mode = res.get("check_mode", "")
                 if c_mode:
+                    test_snapshots[c_mode] = res  # 精准记录当前轮次该项的快照
                     for i in range(table_modes.rowCount()):
                         if table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole) == c_mode:
                             table_modes.item(i, 1).setText("✅ 通过" if success else f"❌ 失败")
@@ -1299,30 +1304,75 @@ class WebTiquConsole(QMainWindow):
         self._active_test_callback = handle_test_result
         
         def do_ai_retry():
+            # 1. 提取带勾选项的精准快照反馈
             chk_res = []
             for i in range(table_modes.rowCount()):
                 if table_modes.item(i, 2).checkState() == Qt.CheckState.Checked:
-                    chk_res.append(f" - [{table_modes.item(i, 0).text()}] 验收失败，本地执行结果: {table_modes.item(i, 1).text()}")
+                    c_mode = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
+                    mode_name = table_modes.item(i, 0).text()
+                    feedback = table_modes.item(i, 1).text()
+                    
+                    snap_info = f" - [{mode_name}] 验收失败，本地执行结果: {feedback}\n"
+                    if c_mode in test_snapshots:
+                        snap_data = test_snapshots[c_mode]
+                        err_msg = snap_data.get('error', snap_data.get('msg', '无'))
+                        snap_info += f"   > 底层报错信息: {err_msg}\n"
+                        if snap_data.get("html_snapshot"):
+                            snap_info += f"   > 【捕获的错误节点 HTML 快照】:\n   {snap_data['html_snapshot']}\n"
+                    chk_res.append(snap_info)
             
             if not chk_res:
                 ans = QMessageBox.question(dlg, "无错误项", "当前未勾选任何失败反馈项，是否继续强行重验？")
                 if ans != QMessageBox.StandardButton.Yes: return
+
+            # 2. 从数据库提取历史避坑记录
+            hist_keys_text = ""
+            try:
+                all_hist = self.db.get_api_history()
+                history_list = []
+                tick_mark = chr(96) * 3
+                for r in all_hist:
+                    try:
+                        clean_res = r['result'].strip()
+                        if clean_res.startswith(tick_mark):
+                            lines = clean_res.split('\n')
+                            if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
+                            if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
+                            clean_res = '\n'.join(lines).strip()
+                        data = json.loads(clean_res)
+                        if isinstance(data, dict): data = [data]
+                        for item in data:
+                            if str(item.get("task_id", "")) == str(t.id) or str(item.get("source_name", "")) == t.name:
+                                history_list.append(f"[时间: {r['time']}] 选择器: {item.get('normalized_selector')}")
+                    except: pass
+                if history_list:
+                    unique_h = []
+                    seen = set()
+                    for h in reversed(history_list):
+                        if h not in seen:
+                            seen.add(h)
+                            unique_h.insert(0, h)
+                    hist_keys_text = "\n".join(unique_h[-3:])
+            except: pass
             
             sys_instruct = """你现在是控件钥匙生成器。
-你之前提供的钥匙在本地验收中失败。请根据以下日志、原始生肉和报错反馈重新提炼。
+你之前提供的钥匙在本地验收中失败。请根据以下原始生肉和报错反馈重新提炼。
 必须返回一个包含 task_id, source_name, role_name, selector_type, normalized_selector, evidence 的 JSON 数组格式！不要输出 markdown！"""
 
             payload_content = f"【原始数据】:\n{json.dumps(raw_info, ensure_ascii=False)}\n\n"
-            payload_content += f"【你给的错误钥匙】:\n{json.dumps(state['ai_data'], ensure_ascii=False)}\n\n"
-            payload_content += f"【报错反馈】\n" + "\n".join(chk_res) + "\n\n"
-            payload_content += f"【底层运行日志 (包含错误命中的 HTML 快照)】:\n{log_panel.toPlainText()}\n\n"
-            payload_content += f"请不要使用外层容器，需要直达最内层可操作节点！请重新输出 JSON 数组！"
+            if hist_keys_text:
+                payload_content += f"【你之前给过的错误钥匙记录 (请参考并避免重复错误)】:\n{hist_keys_text}\n\n"
+            else:
+                payload_content += f"【你给的错误钥匙】:\n{json.dumps(state['ai_data'], ensure_ascii=False)}\n\n"
+                
+            payload_content += f"【当前最新报错反馈与精准快照】\n" + "\n".join(chk_res) + "\n\n"
+            payload_content += f"请不要使用外层容器，需要直达最内层可操作节点！请结合上面的错误快照(如果有)，向内或向外重新寻找真实控件，输出新的 JSON 数组！"
             
             rdlg = QDialog(dlg)
             rdlg.setWindowTitle("🤖 AI 重验 - 发射控制台")
             rdlg.resize(850, 650)
             rlay = QVBoxLayout(rdlg)
-            rlay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的完整记忆上下文，包含你捕获的错误快照：</b>"))
+            rlay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的精准记忆上下文，已剔除冗余日志：</b>"))
             
             redit = QTextEdit()
             redit.setPlainText(f"【系统指令】\n{sys_instruct}\n\n【用户数据载荷】\n{payload_content}")
