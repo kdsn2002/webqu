@@ -809,10 +809,8 @@ class WebTiquConsole(QMainWindow):
         self.api_thread_verify.start()
 
     def on_verify_ai_final(self, success, msg, content, task_id, req_title, req_payload):
-        # 正式将提炼结果落库保存
         self.db.save_api_history(req_title, req_payload, content)
         
-        # 内嵌的弹窗生成器，用于替代不可复制的 QMessageBox
         def show_dialog(title, text_content, is_error=False):
             dlg = QDialog(self)
             dlg.setWindowTitle(title)
@@ -834,38 +832,28 @@ class WebTiquConsole(QMainWindow):
 
         if success:
             try:
-                # 强力清洗：去掉大模型自作聪明的 markdown 外壳
-                clean_content = content.strip()
-                if clean_content.startswith("```"):
-                    lines = clean_content.split('\n')
-                    if len(lines) > 1 and lines[0].startswith("```"):
-                        lines = lines[1:]
-                    if len(lines) > 0 and lines[-1].strip() == "```":
-                        lines = lines[:-1]
-                    clean_content = "\n".join(lines).strip()
+                import re
+                clean_content = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', content.strip(), flags=re.MULTILINE)
+                clean_content = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_content, flags=re.MULTILINE).strip()
 
                 ai_results = json.loads(clean_content)
-                # 兼容大模型返回的是单个字典还是数组
-                if isinstance(ai_results, dict):
-                    ai_results = [ai_results]
+                if isinstance(ai_results, dict): ai_results = [ai_results]
                     
                 updated_count = 0
                 match_log = []
                 
                 for ai_res in ai_results:
-                    # 强制转为字符串，防止 ID 类型（数字/字符串）不匹配
                     target_id = str(ai_res.get("task_id", ""))
                     target_source = str(ai_res.get("source_name", ""))
                     
                     found = False
-                    # 优先使用 task_id，如果没有 task_id 且不是批量处理，则降级使用传入的单一 task_id
                     if not target_id and task_id != "BATCH_PROCESS":
                         target_id = str(task_id)
                         
                     for t in self.payload.tasks:
-                        # 三重绑定逻辑：精准ID -> 任务名称 -> 单一兜底
-                        if (target_id and str(t.id) == target_id) or \
-                           (not target_id and target_source and t.name == target_source):
+                        if (target_id and (target_id == str(t.id) or target_id == t.name)) or \
+                           (target_source and (target_source == t.name or target_source == str(t.id))) or \
+                           (not target_id and not target_source and task_id != "BATCH_PROCESS" and str(t.id) == str(task_id)):
                             t.final_selector = ai_res.get("normalized_selector", "")
                             t.note = json.dumps(ai_res, ensure_ascii=False)
                             updated_count += 1
@@ -874,14 +862,13 @@ class WebTiquConsole(QMainWindow):
                             break
                             
                     if not found:
-                         match_log.append(f"❌ 未能映射到任何控件: {target_source or target_id} (提示: 检查提示词是否要求回传 task_id)")
+                         match_log.append(f"❌ 未能映射到任何控件: task_id=[{target_id}] source_name=[{target_source}]")
                             
                 self.db.save_payload(self.payload)
                 self.refresh_lists()
                 
                 self.update_status(f"✅ 提炼成功！已装填 {updated_count} 个控件", "green")
                 
-                # 弹出更详尽且可复制的装填报告
                 report = f"批量提炼结果装填报告：\n" + "\n".join(match_log) + f"\n\n==========================\n原始清洗后 JSON：\n{clean_content}"
                 show_dialog(f"提炼完成 - 装填了 {updated_count} 个", report)
                 
@@ -965,7 +952,7 @@ class WebTiquConsole(QMainWindow):
         from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QSizePolicy
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
-        import json, time, html
+        import json, time, html, re
         
         t = next((x for x in self.payload.tasks if x.id == tid), None)
         ai_json_str = t.note if t.note and t.note.startswith('{') else "{}"
@@ -982,7 +969,6 @@ class WebTiquConsole(QMainWindow):
             "ai_data": ai_data
         }
         
-        # 【核心优化】：精准追踪每一项的最新测试快照，摒弃臃肿的全局日志
         test_snapshots = {}
 
         dlg = QDialog(self)
@@ -1085,7 +1071,6 @@ class WebTiquConsole(QMainWindow):
                 table_modes.item(i, 1).setText("待测")
                 table_modes.item(i, 1).setForeground(QBrush(QColor("black")))
                 table_modes.item(i, 2).setCheckState(Qt.CheckState.Unchecked)
-            # 加载新钥匙时，清空历史快照，防止污染下一轮验收
             test_snapshots.clear()
 
         # 1. 顶部操作区
@@ -1101,32 +1086,31 @@ class WebTiquConsole(QMainWindow):
         def show_history():
             hdlg = QDialog(dlg)
             hdlg.setWindowTitle(f"🗄️ [{t.name}] 的 AI 钥匙历史记录")
-            hdlg.resize(750, 400)
+            hdlg.resize(850, 450)
             hlay = QVBoxLayout(hdlg)
             table = QTableWidget(0, 3)
             table.setHorizontalHeaderLabels(["生成时间", "选择器 (预览)", "操作"])
+            table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
             table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
             table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             
             all_hist = self.db.get_api_history()
-            tick_mark = chr(96) * 3
             for r in all_hist:
                 try:
-                    clean_res = r['result'].strip()
-                    if clean_res.startswith(tick_mark):
-                        lines = clean_res.split('\n')
-                        if len(lines) > 1 and lines[0].startswith(tick_mark): lines = lines[1:]
-                        if len(lines) > 0 and lines[-1].strip() == tick_mark: lines = lines[:-1]
-                        clean_res = '\n'.join(lines).strip()
+                    clean_res = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', r['result'].strip(), flags=re.MULTILINE)
+                    clean_res = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_res, flags=re.MULTILINE).strip()
                         
                     data = json.loads(clean_res)
                     if isinstance(data, dict): data = [data]
                     for item in data:
-                        if str(item.get("task_id", "")) == str(t.id) or str(item.get("source_name", "")) == t.name:
+                        t_id = str(item.get("task_id", ""))
+                        t_src = str(item.get("source_name", ""))
+                        if (t_id and (t_id == str(t.id) or t_id == t.name)) or (t_src and (t_src == t.name or t_src == str(t.id))):
                             row = table.rowCount()
                             table.insertRow(row)
                             table.setItem(row, 0, QTableWidgetItem(r['time']))
-                            table.setItem(row, 1, QTableWidgetItem(item.get("normalized_selector", "")[:60] + "..."))
+                            table.setItem(row, 1, QTableWidgetItem(item.get("normalized_selector", "")))
                             btn_load = QPushButton("⬇️ 实时载入")
                             def make_load(val):
                                 return lambda: [
@@ -1230,7 +1214,7 @@ class WebTiquConsole(QMainWindow):
         lay_log.addLayout(btn_lay_log)
         lay.addWidget(gb_log, stretch=2)
 
-        # 4. 网页连接工具栏 (应要求移至底部)
+        # 4. 网页连接工具栏
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
@@ -1256,7 +1240,6 @@ class WebTiquConsole(QMainWindow):
         lay_web.addWidget(btn_bind)
         lay.addWidget(gb_web)
 
-        # 执行逻辑
         def execute_test():
             js_script = edit_js.toPlainText()
             row = table_modes.currentRow()
@@ -1287,7 +1270,7 @@ class WebTiquConsole(QMainWindow):
                 res = json.loads(msg)
                 c_mode = res.get("check_mode", "")
                 if c_mode:
-                    test_snapshots[c_mode] = res  # 精准记录当前轮次该项的快照
+                    test_snapshots[c_mode] = res
                     for i in range(table_modes.rowCount()):
                         if table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole) == c_mode:
                             table_modes.item(i, 1).setText("✅ 通过" if success else f"❌ 失败")
@@ -1304,7 +1287,6 @@ class WebTiquConsole(QMainWindow):
         self._active_test_callback = handle_test_result
         
         def do_ai_retry():
-            # 1. 提取带勾选项的精准快照反馈
             chk_res = []
             for i in range(table_modes.rowCount()):
                 if table_modes.item(i, 2).checkState() == Qt.CheckState.Checked:
@@ -1325,26 +1307,20 @@ class WebTiquConsole(QMainWindow):
                 ans = QMessageBox.question(dlg, "无错误项", "当前未勾选任何失败反馈项，是否继续强行重验？")
                 if ans != QMessageBox.StandardButton.Yes: return
 
-            # 2. 从数据库提取历史避坑记录
             hist_keys_text = ""
             try:
                 all_hist = self.db.get_api_history()
                 history_list = []
-                tick_mark = chr(96) * 3
                 for r in all_hist:
-                    try:
-                        clean_res = r['result'].strip()
-                        if clean_res.startswith(tick_mark):
-                            lines = clean_res.split('\n')
-                            if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
-                            if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
-                            clean_res = '\n'.join(lines).strip()
-                        data = json.loads(clean_res)
-                        if isinstance(data, dict): data = [data]
-                        for item in data:
-                            if str(item.get("task_id", "")) == str(t.id) or str(item.get("source_name", "")) == t.name:
-                                history_list.append(f"[时间: {r['time']}] 选择器: {item.get('normalized_selector')}")
-                    except: pass
+                    clean_res = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', r['result'].strip(), flags=re.MULTILINE)
+                    clean_res = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_res, flags=re.MULTILINE).strip()
+                    data = json.loads(clean_res)
+                    if isinstance(data, dict): data = [data]
+                    for item in data:
+                        t_id = str(item.get("task_id", ""))
+                        t_src = str(item.get("source_name", ""))
+                        if (t_id and (t_id == str(t.id) or t_id == t.name)) or (t_src and (t_src == t.name or t_src == str(t.id))):
+                            history_list.append(f"[时间: {r['time']}] 选择器: {item.get('normalized_selector')}")
                 if history_list:
                     unique_h = []
                     seen = set()
@@ -1398,13 +1374,8 @@ class WebTiquConsole(QMainWindow):
                     self.on_verify_ai_final(s, m, c, t.id, f"AI 重验 [{t.name}]", payload_content)
                     if s:
                         try:
-                            clean_c = c.strip()
-                            tick_mark = chr(96) * 3
-                            if clean_c.startswith(tick_mark):
-                                lines = clean_c.split('\n')
-                                if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
-                                if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
-                                clean_c = '\n'.join(lines).strip()
+                            clean_c = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', c.strip(), flags=re.MULTILINE)
+                            clean_c = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_c, flags=re.MULTILINE).strip()
                             res_data = json.loads(clean_c)
                             if isinstance(res_data, list) and len(res_data) > 0: res_data = res_data[0]
                             update_ui_with_new_key(res_data)
