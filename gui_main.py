@@ -955,12 +955,18 @@ class WebTiquConsole(QMainWindow):
         import json, time, html, re
         
         t = next((x for x in self.payload.tasks if x.id == tid), None)
-        ai_json_str = t.note if t.note and t.note.startswith('{') else "{}"
+        
+        ai_json_str = t.note if t.note and (t.note.startswith('{') or t.note.startswith('[')) else "{}"
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
         
         ai_data = {}
-        try: ai_data = json.loads(ai_json_str)
+        try: 
+            parsed = json.loads(ai_json_str)
+            if isinstance(parsed, list) and len(parsed) > 0:
+                ai_data = parsed[0]
+            elif isinstance(parsed, dict):
+                ai_data = parsed
         except: pass
         
         state = {
@@ -982,7 +988,7 @@ class WebTiquConsole(QMainWindow):
         edit_js = QTextEdit()
         
         def get_js(check_mode):
-            return f"""(() => {{
+            return f"""(async () => {{
     document.querySelectorAll('.webtiqu-highlight').forEach(e => {{
         e.style.outline = ''; e.style.backgroundColor = ''; e.classList.remove('webtiqu-highlight');
     }});
@@ -1006,8 +1012,9 @@ class WebTiquConsole(QMainWindow):
     if(els.length === 0) return {{ success: false, details: {{ check_mode: check_mode, error: "未在网页中找到匹配的节点" }} }};
 
     let el = els[0];
+    let highlight_els = [el];
     let result = {{ check_mode: check_mode, found_count: els.length, node_name: el.tagName }};
-    try {{ result.html_snapshot = el.outerHTML.substring(0, 500); }} catch(e){{}}
+    try {{ result.html_snapshot = el.outerHTML.substring(0, 1500); }} catch(e){{}}
     
     let passed = false;
     let rect = el.getBoundingClientRect();
@@ -1021,29 +1028,78 @@ class WebTiquConsole(QMainWindow):
     }} else if (check_mode === 'clickable') {{
         passed = is_visible && !el.disabled && style.pointerEvents !== 'none';
         if (passed) {{
-            try {{ el.scrollIntoView({{behavior: "smooth", block: "center"}}); el.focus(); el.click(); result.msg = "派发 click() 成功"; }}
+            try {{ el.scrollIntoView({{behavior: "smooth", block: "center"}}); el.focus(); el.click(); result.msg = "派发 click() 成功 (注: 当前点击的是原始命中外壳，未做穿透确认)"; }}
             catch(e) {{ result.msg = "派发点击失败: " + e.message; }}
         }} else result.msg = "不可点击 (被隐藏/禁用或拦截)";
     }} else if (check_mode === 'editable') {{
-        passed = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
-        if (passed) {{
+        let is_direct_editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+        if (is_direct_editable) {{
+            passed = true;
+            result.msg = "节点直接可编辑 (原生 INPUT/TEXTAREA/contenteditable)";
             let test_text = '__WEBTiqu_TEST_INPUT__';
             if (test_text !== '__WEBTiqu_TEST_INPUT__') {{
                 try {{
                     el.focus();
                     if (el.isContentEditable) el.innerText = test_text; else el.value = test_text;
                     el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    result.msg = "成功写入测试文本: " + test_text;
-                }} catch(e) {{ result.msg = "强行写入失败: " + e.message; }}
-            }} else result.msg = "节点可编辑 (本次未写入)";
-        }} else result.msg = "不可编辑 (未命中真实 input/textarea)";
+                    result.msg += "\\n✅ 已强行写入测试文本: " + test_text;
+                }} catch(e) {{ passed = false; result.msg = "强行写入失败: " + e.message; }}
+            }} else result.msg += " (本次未要求写入文本)";
+        }} else {{
+            if (is_visible) {{
+                try {{
+                    el.scrollIntoView({{behavior: "smooth", block: "center"}});
+                    el.focus(); el.click();
+                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    
+                    let activeEl = document.activeElement;
+                    if (activeEl && el.contains(activeEl) && activeEl !== document.body) {{
+                        let isActiveEditable = (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable || activeEl.getAttribute('role') === 'textbox');
+                        if (isActiveEditable) {{
+                            passed = true;
+                            result.msg = "🚀 【行为穿透成功】壳不可编辑，但焦点已成功穿透至内部真输入层！";
+                            result.effective_target_tag = activeEl.tagName;
+                            result.effective_target_id = activeEl.id || "";
+                            result.effective_target_class = activeEl.className || "";
+                            result.effective_target_role = activeEl.getAttribute('role') || "";
+                            result.effective_target_is_contenteditable = !!activeEl.isContentEditable;
+                            try {{ result.effective_target_html_snapshot = activeEl.outerHTML.substring(0, 1500); }} catch(e){{}}
+                            
+                            highlight_els = [activeEl];
+                            
+                            let test_text = '__WEBTiqu_TEST_INPUT__';
+                            if (test_text !== '__WEBTiqu_TEST_INPUT__') {{
+                                if (activeEl.isContentEditable) activeEl.innerText = test_text; else activeEl.value = test_text;
+                                activeEl.dispatchEvent(new Event('input', {{ bubbles: true }})); activeEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                result.msg += "\\n✅ 已将测试文本写入真实底层节点。";
+                            }}
+                        }} else {{
+                            passed = false; result.msg = "不可编辑 (穿透后，焦点落在不可编辑节点上: " + activeEl.tagName + ")";
+                        }}
+                    }} else {{
+                        passed = false; result.msg = "不可编辑 (点击外壳后，未发现有效输入子节点获取焦点)";
+                    }}
+                }} catch(e) {{
+                    passed = false; result.msg = "行为穿透异常: " + e.message;
+                }}
+            }} else {{
+                passed = false; result.msg = "不可编辑 (节点处于隐藏状态)";
+            }}
+        }}
     }} else if (check_mode === 'text_readable') {{
-        let txt = el.innerText || el.textContent || el.value || "";
+        let txt = "";
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{
+            txt = el.value || "";
+        }} else {{
+            let clone = el.cloneNode(true);
+            clone.querySelectorAll('script, style, noscript').forEach(n => n.remove());
+            txt = clone.innerText || clone.textContent || "";
+        }}
         passed = txt.trim().length > 0;
-        result.msg = passed ? "读取到文本:\\n" + txt : "节点内无任何文本";
+        result.msg = passed ? "读取到文本(已清洗script):\\n" + txt.substring(0, 200) : "节点内无任何有效文本";
     }}
 
-    els.forEach(e => {{
+    highlight_els.forEach(e => {{
         e.classList.add('webtiqu-highlight');
         e.style.outline = passed ? '5px solid green' : '5px solid orange';
         e.style.backgroundColor = passed ? 'rgba(0, 255, 0, 0.2)' : 'rgba(255, 165, 0, 0.2)';
@@ -1053,7 +1109,7 @@ class WebTiquConsole(QMainWindow):
             e.style.backgroundColor = 'transparent';
         }}, 3000);
     }});
-    try {{ el.scrollIntoView({{behavior: "smooth", block: "center"}}); }} catch(e){{}}
+    try {{ highlight_els[0].scrollIntoView({{behavior: "smooth", block: "center"}}); }} catch(e){{}}
     return {{ success: passed, details: result }};
 }})();"""
 
@@ -1139,7 +1195,7 @@ class WebTiquConsole(QMainWindow):
         lay_ctx.addWidget(btn_history)
         lay.addWidget(gb_ctx)
         
-        # 2. 动态质检区
+        # 2. 动态质检与日志区
         gb_dyn = QGroupBox("🎯 动态质检与日志区")
         lay_dyn = QHBoxLayout(gb_dyn)
         
@@ -1186,7 +1242,6 @@ class WebTiquConsole(QMainWindow):
         btn_lay_action.addWidget(btn_copy_all)
         lay_left.addLayout(btn_lay_action)
         
-        # 将日志区嵌入左侧下方
         gb_log = QGroupBox("🖥️ 实时运行日志")
         lay_log = QVBoxLayout(gb_log)
         lay_log.setContentsMargins(2, 5, 2, 2)
@@ -1221,7 +1276,7 @@ class WebTiquConsole(QMainWindow):
         lay_dyn.addWidget(right_pane, stretch=5)
         lay.addWidget(gb_dyn, stretch=4)
 
-        # 3. 网页连接工具栏 (移至最底部)
+        # 3. 网页连接工具栏
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
@@ -1247,11 +1302,9 @@ class WebTiquConsole(QMainWindow):
         lay_web.addWidget(btn_bind)
         lay.addWidget(gb_web)
 
-        # 打开弹窗时自动请求页面列表，0.6秒后自动刷新下拉框
         self.worker.cmd_queue.put(("LIST_PAGES", ""))
         QTimer.singleShot(600, refresh_pages)
 
-        # 执行逻辑
         def execute_test():
             js_script = edit_js.toPlainText()
             row = table_modes.currentRow()
@@ -1259,7 +1312,7 @@ class WebTiquConsole(QMainWindow):
             active_mode = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             
             if active_mode == "editable":
-                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空不写入)：")
+                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空则只测状态不写入)：")
                 if not ok: return
                 if text:
                     safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n')
@@ -1342,7 +1395,7 @@ class WebTiquConsole(QMainWindow):
                 all_info += f"=== 6. AI 历史记录 ===\n{hist_str}\n\n"
             
             QApplication.clipboard().setText(all_info)
-            QMessageBox.information(dlg, "复制成功", "已将【原始数据 + 当前钥匙 + 验收状态 + 实时日志 + 历史记录 + 当前JS脚本】全量打包至剪贴板！")
+            QMessageBox.information(dlg, "复制成功", "已将全量整合信息打包至剪贴板！")
 
         btn_copy_all.clicked.connect(do_copy_all)
 
