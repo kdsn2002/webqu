@@ -949,7 +949,10 @@ class WebTiquConsole(QMainWindow):
             self.worker.cmd_queue.put(("BIND_PAGE", idx))
 
     def test_captured_node(self, tid):
-        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication
+        from PyQt6.QtWidgets import (QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, 
+                                     QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, 
+                                     QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, 
+                                     QDialog, QMessageBox, QApplication, QProgressDialog)
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
         import json, time, html, re
@@ -1242,6 +1245,7 @@ class WebTiquConsole(QMainWindow):
         btn_lay_action.addWidget(btn_copy_all)
         lay_left.addLayout(btn_lay_action)
         
+        # 将日志区嵌入左侧下方
         gb_log = QGroupBox("🖥️ 实时运行日志")
         lay_log = QVBoxLayout(gb_log)
         lay_log.setContentsMargins(2, 5, 2, 2)
@@ -1249,9 +1253,17 @@ class WebTiquConsole(QMainWindow):
         log_panel.setReadOnly(True)
         log_panel.setStyleSheet("font-family: Consolas; background: #000; color: #0f0; font-size: 13px;")
         lay_log.addWidget(log_panel)
+        
+        # 【修复】：重新加入复制日志和清空日志的水平布局
+        btn_lay_log = QHBoxLayout()
+        btn_cpy_log = QPushButton("📋 复制日志")
+        btn_cpy_log.clicked.connect(lambda: QApplication.clipboard().setText(log_panel.toPlainText()))
         btn_clr_log = QPushButton("🗑️ 清空日志")
         btn_clr_log.clicked.connect(log_panel.clear)
-        lay_log.addWidget(btn_clr_log)
+        btn_lay_log.addWidget(btn_cpy_log)
+        btn_lay_log.addWidget(btn_clr_log)
+        lay_log.addLayout(btn_lay_log)
+        
         lay_left.addWidget(gb_log, stretch=3)
         
         # --- 右侧面板：专属探测脚本 ---
@@ -1276,23 +1288,60 @@ class WebTiquConsole(QMainWindow):
         lay_dyn.addWidget(right_pane, stretch=5)
         lay.addWidget(gb_dyn, stretch=4)
 
-        # 3. 网页连接工具栏
+        # 3. 网页连接工具栏 (移至最底部)
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
-        from PyQt6.QtWidgets import QSizePolicy
+        
         combo_pages = QComboBox()
+        from PyQt6.QtWidgets import QSizePolicy
         combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         
-        def refresh_pages():
+        def refresh_pages_ui():
             combo_pages.clear()
-            if hasattr(self, 'available_pages'):
+            if hasattr(self, 'available_pages') and self.available_pages:
                 for i, pg in enumerate(self.available_pages):
                     try: combo_pages.addItem(f"[{i}] {pg.title()[:30]}... - {pg.url[:40]}", i)
                     except: pass
-        
+                combo_pages.setEnabled(True)
+            else:
+                combo_pages.addItem("❌ 网页列表为空，请检查浏览器")
+                combo_pages.setEnabled(True)
+
+        def trigger_refresh_with_progress():
+            combo_pages.clear()
+            combo_pages.addItem("⏳ 正在获取网页列表...")
+            combo_pages.setEnabled(False)
+            
+            # 【修复】：弹出阻断式的进度窗，强行等待异步抓取结果返回
+            pdlg = QProgressDialog("正在连接 Playwright 获取当前浏览器页面列表...\n(如果一直卡住，请检查 Chrome 9222 端口是否启动)", "取消", 0, 0, dlg)
+            pdlg.setWindowTitle("刷新网页列表")
+            pdlg.setWindowModality(Qt.WindowModality.WindowModal)
+            pdlg.setCancelButton(None)
+            pdlg.show()
+
+            self.available_pages = [] # 清空旧数据
+            self.worker.cmd_queue.put(("LIST_PAGES", ""))
+
+            def check_pages_progress():
+                if hasattr(self, 'available_pages') and len(self.available_pages) > 0:
+                    pdlg.accept()
+                    refresh_pages_ui()
+                else:
+                    check_pages_progress.attempts += 1
+                    if check_pages_progress.attempts > 20: # 最多等 4 秒
+                        pdlg.accept()
+                        refresh_pages_ui()
+                        QMessageBox.warning(dlg, "获取超时", "获取网页列表超时！\n请确保你的目标 Chrome 浏览器已带有 --remote-debugging-port=9222 参数启动。")
+                    else:
+                        QTimer.singleShot(200, check_pages_progress)
+
+            check_pages_progress.attempts = 0
+            QTimer.singleShot(200, check_pages_progress)
+
         btn_refresh = QPushButton("🔄 刷新网页列表")
-        btn_refresh.clicked.connect(lambda: [self.worker.cmd_queue.put(("LIST_PAGES", "")), QTimer.singleShot(500, refresh_pages)])
+        btn_refresh.clicked.connect(trigger_refresh_with_progress)
+        
         btn_bind = QPushButton("🔗 接管并置前")
         btn_bind.setStyleSheet("background-color: #bbdefb; font-weight: bold;")
         btn_bind.clicked.connect(lambda: self.worker.cmd_queue.put(("BIND_PAGE", combo_pages.currentData())) if combo_pages.currentData() is not None else None)
@@ -1302,8 +1351,8 @@ class WebTiquConsole(QMainWindow):
         lay_web.addWidget(btn_bind)
         lay.addWidget(gb_web)
 
-        self.worker.cmd_queue.put(("LIST_PAGES", ""))
-        QTimer.singleShot(600, refresh_pages)
+        # 打开面板时自动触发带进度条的安全刷新
+        QTimer.singleShot(100, trigger_refresh_with_progress)
 
         def execute_test():
             js_script = edit_js.toPlainText()
@@ -1395,7 +1444,7 @@ class WebTiquConsole(QMainWindow):
                 all_info += f"=== 6. AI 历史记录 ===\n{hist_str}\n\n"
             
             QApplication.clipboard().setText(all_info)
-            QMessageBox.information(dlg, "复制成功", "已将全量整合信息打包至剪贴板！")
+            QMessageBox.information(dlg, "复制成功", "已将【原始数据 + 当前钥匙 + 验收状态 + 实时日志 + 历史记录 + 当前JS脚本】全量打包至剪贴板！")
 
         btn_copy_all.clicked.connect(do_copy_all)
 
