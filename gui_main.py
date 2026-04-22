@@ -949,7 +949,7 @@ class WebTiquConsole(QMainWindow):
             self.worker.cmd_queue.put(("BIND_PAGE", idx))
 
     def test_captured_node(self, tid):
-        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QSizePolicy
+        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
         import json, time, html, re
@@ -973,7 +973,7 @@ class WebTiquConsole(QMainWindow):
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
-        dlg.resize(1150, 850)
+        dlg.resize(1200, 850)
         lay = QVBoxLayout(dlg)
         
         raw_info = {"task_name": t.name, "raw_path": t.raw_path, "raw_html": t.raw_html[:1500] if t.raw_html else ""}
@@ -1015,7 +1015,7 @@ class WebTiquConsole(QMainWindow):
     let is_visible = (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none');
 
     if (check_mode === 'exists') {{
-        passed = true; result.msg = "节点存在于 DOM 中";
+        passed = true; result.msg = is_visible ? "节点存在于 DOM 中" : "节点存在于 DOM 中 (但当前被隐藏或宽高等于0，无法显示绿框高亮)";
     }} else if (check_mode === 'visible') {{
         passed = is_visible; result.msg = is_visible ? "肉眼可见" : "处于隐藏状态或尺寸为0";
     }} else if (check_mode === 'clickable') {{
@@ -1096,10 +1096,15 @@ class WebTiquConsole(QMainWindow):
             table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             
             all_hist = self.db.get_api_history()
+            tick_mark = chr(96) * 3
             for r in all_hist:
                 try:
-                    clean_res = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', r['result'].strip(), flags=re.MULTILINE)
-                    clean_res = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_res, flags=re.MULTILINE).strip()
+                    clean_res = r['result'].strip()
+                    if clean_res.startswith(tick_mark):
+                        lines = clean_res.split('\n')
+                        if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
+                        if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
+                        clean_res = '\n'.join(lines).strip()
                         
                     data = json.loads(clean_res)
                     if isinstance(data, dict): data = [data]
@@ -1135,9 +1140,10 @@ class WebTiquConsole(QMainWindow):
         lay.addWidget(gb_ctx)
         
         # 2. 动态质检区
-        gb_dyn = QGroupBox("🎯 动态质检区")
+        gb_dyn = QGroupBox("🎯 动态质检与日志区")
         lay_dyn = QHBoxLayout(gb_dyn)
         
+        # --- 左侧面板：表格 + 按钮 + 实时日志 ---
         left_pane = QWidget()
         lay_left = QVBoxLayout(left_pane)
         lay_left.setContentsMargins(0, 0, 0, 0)
@@ -1164,17 +1170,36 @@ class WebTiquConsole(QMainWindow):
             chk.setCheckState(Qt.CheckState.Unchecked)
             table_modes.setItem(i, 2, chk)
             
-        lay_left.addWidget(table_modes)
+        lay_left.addWidget(table_modes, stretch=2)
         
         btn_lay_action = QHBoxLayout()
         btn_verify = QPushButton("✅ 验收")
-        btn_verify.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 10px;")
         btn_ai_retry = QPushButton("🤖 AI 重验")
-        btn_ai_retry.setStyleSheet("background-color: #ce93d8; font-weight: bold; padding: 10px;")
+        btn_copy_all = QPushButton("🌟 全案整合复制")
+        
+        btn_verify.setStyleSheet("background-color: #c8e6c9; font-weight: bold; padding: 8px;")
+        btn_ai_retry.setStyleSheet("background-color: #ce93d8; font-weight: bold; padding: 8px;")
+        btn_copy_all.setStyleSheet("background-color: #fff59d; font-weight: bold; padding: 8px;")
+        
         btn_lay_action.addWidget(btn_verify)
         btn_lay_action.addWidget(btn_ai_retry)
+        btn_lay_action.addWidget(btn_copy_all)
         lay_left.addLayout(btn_lay_action)
         
+        # 将日志区嵌入左侧下方
+        gb_log = QGroupBox("🖥️ 实时运行日志")
+        lay_log = QVBoxLayout(gb_log)
+        lay_log.setContentsMargins(2, 5, 2, 2)
+        log_panel = QTextEdit()
+        log_panel.setReadOnly(True)
+        log_panel.setStyleSheet("font-family: Consolas; background: #000; color: #0f0; font-size: 13px;")
+        lay_log.addWidget(log_panel)
+        btn_clr_log = QPushButton("🗑️ 清空日志")
+        btn_clr_log.clicked.connect(log_panel.clear)
+        lay_log.addWidget(btn_clr_log)
+        lay_left.addWidget(gb_log, stretch=3)
+        
+        # --- 右侧面板：专属探测脚本 ---
         right_pane = QWidget()
         lay_right = QVBoxLayout(right_pane)
         lay_right.setContentsMargins(0, 0, 0, 0)
@@ -1192,29 +1217,11 @@ class WebTiquConsole(QMainWindow):
         lay_right.addWidget(edit_js)
         lay_right.addWidget(btn_cpy_js)
         
-        lay_dyn.addWidget(left_pane, stretch=4)
-        lay_dyn.addWidget(right_pane, stretch=6)
+        lay_dyn.addWidget(left_pane, stretch=5)
+        lay_dyn.addWidget(right_pane, stretch=5)
         lay.addWidget(gb_dyn, stretch=3)
-        
-        # 3. 实时运行日志区
-        gb_log = QGroupBox("🖥️ 实时运行日志")
-        lay_log = QVBoxLayout(gb_log)
-        log_panel = QTextEdit()
-        log_panel.setReadOnly(True)
-        log_panel.setStyleSheet("font-family: Consolas; background: #000; color: #0f0; font-size: 13px;")
-        lay_log.addWidget(log_panel)
-        
-        btn_lay_log = QHBoxLayout()
-        btn_cpy_log = QPushButton("📋 复制全部日志")
-        btn_cpy_log.clicked.connect(lambda: QApplication.clipboard().setText(log_panel.toPlainText()))
-        btn_clr_log = QPushButton("🗑️ 清空日志")
-        btn_clr_log.clicked.connect(log_panel.clear)
-        btn_lay_log.addWidget(btn_cpy_log)
-        btn_lay_log.addWidget(btn_clr_log)
-        lay_log.addLayout(btn_lay_log)
-        lay.addWidget(gb_log, stretch=2)
 
-        # 4. 网页连接工具栏
+        # 3. 网页连接工具栏 (已移至最底部)
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
@@ -1240,6 +1247,7 @@ class WebTiquConsole(QMainWindow):
         lay_web.addWidget(btn_bind)
         lay.addWidget(gb_web)
 
+        # 执行逻辑
         def execute_test():
             js_script = edit_js.toPlainText()
             row = table_modes.currentRow()
@@ -1286,6 +1294,53 @@ class WebTiquConsole(QMainWindow):
             
         self._active_test_callback = handle_test_result
         
+        def do_copy_all():
+            chk_res = []
+            for i in range(table_modes.rowCount()):
+                chk_res.append(f" - [{table_modes.item(i, 0).text()}] 状态: {table_modes.item(i, 1).text()}")
+            
+            hist_str = ""
+            try:
+                all_hist = self.db.get_api_history()
+                history_list = []
+                tick_mark = chr(96) * 3
+                for r in all_hist:
+                    clean_res = r['result'].strip()
+                    if clean_res.startswith(tick_mark):
+                        lines = clean_res.split('\n')
+                        if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
+                        if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
+                        clean_res = '\n'.join(lines).strip()
+                    data = json.loads(clean_res)
+                    if isinstance(data, dict): data = [data]
+                    for item in data:
+                        t_id = str(item.get("task_id", ""))
+                        t_src = str(item.get("source_name", ""))
+                        if (t_id and (t_id == str(t.id) or t_id == t.name)) or (t_src and (t_src == t.name or t_src == str(t.id))):
+                            history_list.append(f"[时间: {r['time']}] 选择器: {item.get('normalized_selector')}")
+                if history_list:
+                    unique_h = []
+                    seen = set()
+                    for h in reversed(history_list):
+                        if h not in seen:
+                            seen.add(h)
+                            unique_h.insert(0, h)
+                    hist_str = "\n".join(unique_h)
+            except: pass
+
+            all_info = f"【当前页面全案整合信息】\n\n"
+            all_info += f"=== 1. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False, indent=2)}\n\n"
+            all_info += f"=== 2. 当前装配钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False, indent=2)}\n\n"
+            all_info += f"=== 3. 验收结果表 ===\n" + "\n".join(chk_res) + "\n\n"
+            all_info += f"=== 4. 实时运行日志 ===\n{log_panel.toPlainText()}\n\n"
+            if hist_str:
+                all_info += f"=== 5. AI 历史记录 ===\n{hist_str}\n\n"
+            
+            QApplication.clipboard().setText(all_info)
+            QMessageBox.information(dlg, "复制成功", "已将【原始数据 + 当前钥匙 + 验收状态 + 实时日志 + 历史记录】全量打包至剪贴板！")
+
+        btn_copy_all.clicked.connect(do_copy_all)
+
         def do_ai_retry():
             chk_res = []
             for i in range(table_modes.rowCount()):
@@ -1311,9 +1366,14 @@ class WebTiquConsole(QMainWindow):
             try:
                 all_hist = self.db.get_api_history()
                 history_list = []
+                tick_mark = chr(96) * 3
                 for r in all_hist:
-                    clean_res = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', r['result'].strip(), flags=re.MULTILINE)
-                    clean_res = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_res, flags=re.MULTILINE).strip()
+                    clean_res = r['result'].strip()
+                    if clean_res.startswith(tick_mark):
+                        lines = clean_res.split('\n')
+                        if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
+                        if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
+                        clean_res = '\n'.join(lines).strip()
                     data = json.loads(clean_res)
                     if isinstance(data, dict): data = [data]
                     for item in data:
@@ -1374,8 +1434,13 @@ class WebTiquConsole(QMainWindow):
                     self.on_verify_ai_final(s, m, c, t.id, f"AI 重验 [{t.name}]", payload_content)
                     if s:
                         try:
-                            clean_c = re.sub(r'^\s*\x60{3}[A-Za-z0-9_-]*\s*\n?', '', c.strip(), flags=re.MULTILINE)
-                            clean_c = re.sub(r'\n?\s*\x60{3}\s*$', '', clean_c, flags=re.MULTILINE).strip()
+                            clean_c = c.strip()
+                            tick_mark = chr(96) * 3
+                            if clean_c.startswith(tick_mark):
+                                lines = clean_c.split('\n')
+                                if len(lines)>1 and lines[0].startswith(tick_mark): lines=lines[1:]
+                                if len(lines)>0 and lines[-1].strip()==tick_mark: lines=lines[:-1]
+                                clean_c = '\n'.join(lines).strip()
                             res_data = json.loads(clean_c)
                             if isinstance(res_data, list) and len(res_data) > 0: res_data = res_data[0]
                             update_ui_with_new_key(res_data)
