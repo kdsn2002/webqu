@@ -11,7 +11,7 @@ from dataclasses import asdict
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QPushButton, QLabel, QMessageBox, QDialog, QTextEdit, QFormLayout, 
                              QLineEdit, QSplitter, QInputDialog, QTableWidget, QTableWidgetItem, 
-                             QHeaderView, QAbstractItemView, QListWidget, QTabWidget, QComboBox)
+                             QHeaderView, QAbstractItemView, QListWidget, QTabWidget, QComboBox, QCheckBox)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings, QTimer
 from PyQt6.QtGui import QColor, QBrush, QFont
 
@@ -393,8 +393,16 @@ class WebTiquConsole(QMainWindow):
         self.btn_conn = QPushButton("🔄 重连浏览器"); self.btn_conn.clicked.connect(self.start_worker)
         self.btn_history = QPushButton("🗄️ API 历史"); self.btn_history.clicked.connect(self.open_history)
         self.btn_api = QPushButton("⚙️ API 配置"); self.btn_api.clicked.connect(self.open_api_settings)
+        self.chk_topmost = QCheckBox("📌 控制塔始终置顶")
+        self.chk_topmost.setChecked(False) # 默认不置顶
+        def toggle_main_topmost(state):
+            if state: self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            else: self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            self.show()
+        self.chk_topmost.stateChanged.connect(toggle_main_topmost)
         top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_conn)
         top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
+        top_lay.addWidget(self.chk_topmost)
         main_layout.addLayout(top_lay)
 
         header_lay = QHBoxLayout()
