@@ -1119,23 +1119,54 @@ class WebTiquConsole(QMainWindow):
         let is_direct_editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
         
         async function verifyInput(targetEl) {{
-            let test_text = '__WEBTiqu_TEST_INPUT__';
-            if (test_text === '__WEBTiqu_TEST_INPUT__') {{
+            let input_mode = '__WEBTIQU_INPUT_MODE__'; 
+            let requested_text = '__WEBTiqu_TEST_INPUT__';
+            let fallback_used = false;
+            let test_text = requested_text;
+
+            // 严禁静默兜底：如果模式明确是 verify_only 或者根本没传用户字符，才使用随机探针
+            if (input_mode === '__WEBTIQU_INPUT_MODE__' || input_mode === 'verify_only' || !requested_text) {{
                  test_text = 'WebTiqu_Verify_' + Math.random().toString(36).substring(7);
+                 fallback_used = true;
+                 input_mode = 'verify_only';
+            }} else {{
+                 input_mode = 'inject_user_text';
             }}
+
             try {{
                 targetEl.focus();
-                if (targetEl.isContentEditable) targetEl.innerText = test_text; else targetEl.value = test_text;
+                
+                // 升级版：尝试更高级的排版置入方法以穿透富文本框架 (如 ProseMirror)
+                if (targetEl.isContentEditable) {{
+                    if (!document.execCommand('insertText', false, test_text)) {{
+                        targetEl.innerText = test_text;
+                    }}
+                }} else {{
+                    targetEl.value = test_text;
+                }}
+                
                 targetEl.dispatchEvent(new Event('input', {{ bubbles: true }})); 
                 targetEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 
                 await new Promise(r => requestAnimationFrame(r));
                 
                 let read_txt = targetEl.innerText || targetEl.value || targetEl.textContent || "";
-                if (read_txt.includes(test_text)) {{
-                     return {{ ok: true, msg: "\\n✅ 强制写入验证成功，框架已接管输入: " + test_text }};
+                let actual_injected_text = read_txt;
+                
+                let is_success = false;
+                if (input_mode === 'verify_only') {{
+                     is_success = read_txt.includes(test_text);
                 }} else {{
-                     return {{ ok: false, msg: "\\n❌ 伪装失败：强行写入后无法回读，说明不是真正的底层输入点！" }};
+                     // 精确置入模式下，必须严格比对用户指定文本
+                     is_success = read_txt.includes(requested_text);
+                }}
+                
+                let log_str = "\\n[运行模式]: " + input_mode + "\\n[随机兜底]: " + fallback_used + "\\n[预期写入]: " + (fallback_used ? "(能力探针随机码)" : requested_text) + "\\n[实际读出]: " + actual_injected_text;
+
+                if (is_success) {{
+                     return {{ ok: true, msg: "\\n✅ 写入验证成功！框架已接管输入。" + log_str }};
+                }} else {{
+                     return {{ ok: false, msg: "\\n❌ 伪装失败：置入未生效或回读内容不一致，说明未真正接管输入层！" + log_str }};
                 }}
             }} catch(e) {{ return {{ ok: false, msg: "\\n❌ 写入异常: " + e.message }}; }}
         }}
@@ -1538,11 +1569,15 @@ class WebTiquConsole(QMainWindow):
             active_mode = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             
             if active_mode == "editable":
-                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空将强制使用隐藏特征码测试)：")
+                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空将进入'能力验证'模式，使用随机探针)：")
                 if not ok: return
-                if text:
-                    safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n')
-                    js_script = js_script.replace('__WEBTiqu_TEST_INPUT__', safe_text)
+                
+                safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n') if text else ""
+                mode_str = "inject_user_text" if text else "verify_only"
+                
+                # 核心修复：分离占位符，避免内容被全局错误替换
+                js_script = js_script.replace('__WEBTiqu_TEST_INPUT__', safe_text)
+                js_script = js_script.replace('__WEBTIQU_INPUT_MODE__', mode_str)
             
             safe_log = html.escape(f"\n--- [发起探测 {time.strftime('%H:%M:%S')}] 注入执行... ---")
             log_panel.append(safe_log)
