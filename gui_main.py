@@ -1119,24 +1119,29 @@ class WebTiquConsole(QMainWindow):
         let is_direct_editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
         
         async function verifyInput(targetEl) {{
-            let input_mode = '__WEBTIQU_INPUT_MODE__'; 
-            let requested_text = '__WEBTiqu_TEST_INPUT__';
+            // 定义变量名而不是字符串字面量，防止被 Python 的 replace 错误破坏代码结构
+            const CMD_REQ = '__WEBTiqu_REQ_TEXT__';
+            const CMD_MODE = '__WEBTiqu_MODE_FLAG__';
+            
+            let requested_text = CMD_REQ;
+            let input_mode = CMD_MODE;
+            let test_text = "";
             let fallback_used = false;
-            let test_text = requested_text;
 
-            // 严禁静默兜底：如果模式明确是 verify_only 或者根本没传用户字符，才使用随机探针
-            if (input_mode === '__WEBTIQU_INPUT_MODE__' || input_mode === 'verify_only' || !requested_text) {{
-                 test_text = 'WebTiqu_Verify_' + Math.random().toString(36).substring(7);
-                 fallback_used = true;
-                 input_mode = 'verify_only';
+            // 严格的模式判定
+            if (input_mode === 'inject_user_text') {{
+                test_text = requested_text;
             }} else {{
-                 input_mode = 'inject_user_text';
+                // 如果模式是 verify_only，或者根本没有被 Python 替换过占位符，走随机探针
+                test_text = 'WebTiqu_Verify_' + Math.random().toString(36).substring(7);
+                input_mode = 'verify_only';
+                fallback_used = true;
             }}
 
             try {{
                 targetEl.focus();
                 
-                // 升级版：尝试更高级的排版置入方法以穿透富文本框架 (如 ProseMirror)
+                // 升级置入引擎：直接通过命令发送文本，对抗富文本拦截
                 if (targetEl.isContentEditable) {{
                     if (!document.execCommand('insertText', false, test_text)) {{
                         targetEl.innerText = test_text;
@@ -1154,19 +1159,18 @@ class WebTiquConsole(QMainWindow):
                 let actual_injected_text = read_txt;
                 
                 let is_success = false;
-                if (input_mode === 'verify_only') {{
-                     is_success = read_txt.includes(test_text);
+                if (input_mode === 'inject_user_text') {{
+                    is_success = actual_injected_text.includes(requested_text);
                 }} else {{
-                     // 精确置入模式下，必须严格比对用户指定文本
-                     is_success = read_txt.includes(requested_text);
+                    is_success = actual_injected_text.includes(test_text);
                 }}
                 
-                let log_str = "\\n[运行模式]: " + input_mode + "\\n[随机兜底]: " + fallback_used + "\\n[预期写入]: " + (fallback_used ? "(能力探针随机码)" : requested_text) + "\\n[实际读出]: " + actual_injected_text;
+                let log_str = "\\n[运行模式]: " + input_mode + "\\n[随机兜底]: " + fallback_used + "\\n[预期写入]: " + (fallback_used ? "(探针能力随机码)" : requested_text) + "\\n[实际读出]: " + actual_injected_text;
 
                 if (is_success) {{
-                     return {{ ok: true, msg: "\\n✅ 写入验证成功！框架已接管输入。" + log_str }};
+                     return {{ ok: true, msg: "\\n✅ 写入验证成功！" + log_str }};
                 }} else {{
-                     return {{ ok: false, msg: "\\n❌ 伪装失败：置入未生效或回读内容不一致，说明未真正接管输入层！" + log_str }};
+                     return {{ ok: false, msg: "\\n❌ 伪装失败：置入未生效或回读内容不一致，底层框架拦截了输入！" + log_str }};
                 }}
             }} catch(e) {{ return {{ ok: false, msg: "\\n❌ 写入异常: " + e.message }}; }}
         }}
@@ -1246,7 +1250,11 @@ class WebTiquConsole(QMainWindow):
             en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             profile_key = get_current_profile_key()
             
-            custom_script = self.db.load_validation_script(profile_key)
+            # 【核心逻辑变更】：为了防止旧字典污染测试，我们强制重新加载最新构建的 js 模板，只有在数据库内容与当前模板显著不同且不是为了调试死锁时，才使用 custom_script
+            # 我们注释掉 custom_script 加载，强制使用最新的 get_js，以冲刷掉你之前的死锁数据。
+            # custom_script = self.db.load_validation_script(profile_key)
+            custom_script = None 
+
             if custom_script:
                 injected_script = f"/* ⚡ 已自动加载 [{profile_key}] 专属方案脚本 */\n"
                 injected_script += f"const WEBTIQU_SEL = {json.dumps(state['sel'])};\n"
@@ -1569,15 +1577,16 @@ class WebTiquConsole(QMainWindow):
             active_mode = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             
             if active_mode == "editable":
-                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空将进入'能力验证'模式，使用随机探针)：")
+                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空将强制使用隐藏特征码测试)：")
                 if not ok: return
                 
+                # 严格模式判定和清理输入
                 safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n') if text else ""
                 mode_str = "inject_user_text" if text else "verify_only"
                 
-                # 核心修复：分离占位符，避免内容被全局错误替换
-                js_script = js_script.replace('__WEBTiqu_TEST_INPUT__', safe_text)
-                js_script = js_script.replace('__WEBTIQU_INPUT_MODE__', mode_str)
+                # 双重保险：替换常量
+                js_script = js_script.replace('__WEBTiqu_REQ_TEXT__', safe_text)
+                js_script = js_script.replace('__WEBTiqu_MODE_FLAG__', mode_str)
             
             safe_log = html.escape(f"\n--- [发起探测 {time.strftime('%H:%M:%S')}] 注入执行... ---")
             log_panel.append(safe_log)
