@@ -75,6 +75,17 @@ class TaskDBManager:
                           (profile_key TEXT PRIMARY KEY,
                            script_text TEXT NOT NULL,
                            updated_at TIMESTAMP DEFAULT (datetime('now','localtime')))''')
+
+        cursor.execute('''
+                CREATE TABLE IF NOT EXISTS final_verified_assets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_name TEXT,
+                    profile_key TEXT,
+                    selector TEXT,
+                    script_content TEXT,
+                    created_at TEXT
+                )
+            ''')
         conn.commit()
         conn.close()
 
@@ -203,3 +214,39 @@ class TaskDBManager:
         row = cursor.fetchone()
         conn.close()
         return row[0] if row and row[0] else None
+
+    def save_final_asset(self, task_name, profile_key, selector, script_content):
+        try:
+            conn = sqlite3.connect(self.db_name)
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO final_verified_assets (task_name, profile_key, selector, script_content, created_at)
+                VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+            ''', (task_name, profile_key, selector, script_content))
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            print(f"保存最终资产失败: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+
+    def get_final_assets(self):
+        try:
+            conn = sqlite3.connect(self.db_name)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM final_verified_assets ORDER BY id DESC')
+            rows = [dict(row) for row in cursor.fetchall()]
+            conn.close()
+            return rows
+        except Exception as e:
+            print(f"读取最终资产失败: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return []

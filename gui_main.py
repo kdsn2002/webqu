@@ -1033,7 +1033,6 @@ class WebTiquConsole(QMainWindow):
             "ai_data": ai_data
         }
         
-        # 【核心落地：内置 GPT 的运行脚本方案表】
         VALIDATION_PROFILES = {
             "gpt.chat_page.composer_input": {
                 "forbidden_selectors": ["textarea[name='prompt-textarea']", ".wcDTda_prosemirror-parent", "#prompt-textarea p", "#prompt-textarea p.placeholder"],
@@ -1119,7 +1118,6 @@ class WebTiquConsole(QMainWindow):
         let is_direct_editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
         
         async function verifyInput(targetEl) {{
-            // 定义变量名而不是字符串字面量，防止被 Python 的 replace 错误破坏代码结构
             const CMD_REQ = '__WEBTiqu_REQ_TEXT__';
             const CMD_MODE = '__WEBTiqu_MODE_FLAG__';
             
@@ -1128,11 +1126,9 @@ class WebTiquConsole(QMainWindow):
             let test_text = "";
             let fallback_used = false;
 
-            // 严格的模式判定
             if (input_mode === 'inject_user_text') {{
                 test_text = requested_text;
             }} else {{
-                // 如果模式是 verify_only，或者根本没有被 Python 替换过占位符，走随机探针
                 test_text = 'WebTiqu_Verify_' + Math.random().toString(36).substring(7);
                 input_mode = 'verify_only';
                 fallback_used = true;
@@ -1141,7 +1137,6 @@ class WebTiquConsole(QMainWindow):
             try {{
                 targetEl.focus();
                 
-                // 升级置入引擎：直接通过命令发送文本，对抗富文本拦截
                 if (targetEl.isContentEditable) {{
                     if (!document.execCommand('insertText', false, test_text)) {{
                         targetEl.innerText = test_text;
@@ -1250,11 +1245,7 @@ class WebTiquConsole(QMainWindow):
             en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             profile_key = get_current_profile_key()
             
-            # 【核心逻辑变更】：为了防止旧字典污染测试，我们强制重新加载最新构建的 js 模板，只有在数据库内容与当前模板显著不同且不是为了调试死锁时，才使用 custom_script
-            # 我们注释掉 custom_script 加载，强制使用最新的 get_js，以冲刷掉你之前的死锁数据。
-            # custom_script = self.db.load_validation_script(profile_key)
             custom_script = None 
-
             if custom_script:
                 injected_script = f"/* ⚡ 已自动加载 [{profile_key}] 专属方案脚本 */\n"
                 injected_script += f"const WEBTIQU_SEL = {json.dumps(state['sel'])};\n"
@@ -1273,7 +1264,6 @@ class WebTiquConsole(QMainWindow):
             new_role = new_data.get("role_name", "")
             if new_role: edit_role.setText(new_role)
             
-            # 【黑名单拦截预警】
             curr_key = get_current_profile_key()
             profile = VALIDATION_PROFILES.get(curr_key, {})
             if "forbidden_selectors" in profile and state["sel"] in profile["forbidden_selectors"]:
@@ -1288,14 +1278,17 @@ class WebTiquConsole(QMainWindow):
                 table_modes.item(i, 2).setCheckState(Qt.CheckState.Unchecked)
             test_snapshots.clear()
 
+        # 【核心落地 1：顶部按钮区追加 🏆 【最终生成】 按钮】
         gb_ctx = QGroupBox("📦 节点数据与历史操作")
         lay_ctx = QHBoxLayout(gb_ctx)
         btn_cpy_raw = QPushButton("📋 复制原始证据")
         btn_cpy_raw.clicked.connect(lambda: QApplication.clipboard().setText(json.dumps(raw_info, indent=2, ensure_ascii=False)))
         btn_cpy_key = QPushButton("📋 复制当前钥匙")
         btn_cpy_key.clicked.connect(lambda: QApplication.clipboard().setText(json.dumps(state["ai_data"], indent=2, ensure_ascii=False)))
-        btn_history = QPushButton("🗄️ AI 返回记录 (弹窗)")
+        btn_history = QPushButton("🗄️ AI 返回记录")
         btn_history.setStyleSheet("background-color: #ffe082; font-weight: bold;")
+        btn_final_asset = QPushButton("🏆 【最终生成】(资产收容)")
+        btn_final_asset.setStyleSheet("background-color: #ffd54f; font-weight: bold; border: 2px solid #ff8f00;")
         
         def show_history():
             hdlg = QDialog(dlg)
@@ -1346,11 +1339,106 @@ class WebTiquConsole(QMainWindow):
             if table.rowCount() == 0: hlay.addWidget(QLabel("暂无历史记录。"))
             hlay.addWidget(table)
             hdlg.exec()
+
+        # 【核心落地 2：资产大盘展示与存入判定】
+        def show_final_assets():
+            hdlg = QDialog(dlg)
+            hdlg.setWindowTitle("🏆 最终验证通过资产大盘")
+            hdlg.resize(950, 550)
+            hlay = QVBoxLayout(hdlg)
             
+            assets = self.db.get_final_assets()
+            
+            btn_save_curr = QPushButton("📥 将当前页面成果判定并存入资产库")
+            btn_save_curr.setStyleSheet("background-color: #81c784; font-weight: bold; font-size: 14px; padding: 10px;")
+            
+            def do_verify_and_save():
+                p_key = get_current_profile_key()
+                profile = VALIDATION_PROFILES.get(p_key, {})
+                hard_checks = profile.get("hard_checks", ["exists", "visible", "clickable", "editable", "text_readable"])
+                
+                is_perfect = True
+                for i in range(table_modes.rowCount()):
+                    mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
+                    status_text = table_modes.item(i, 1).text()
+                    if mode_en in hard_checks and "✅" not in status_text:
+                        is_perfect = False
+                        break
+                        
+                if not is_perfect:
+                    QMessageBox.warning(hdlg, "拒收", f"当前控制台左侧的硬指标({','.join(hard_checks)})未全部 ✅ 通过！\n资产库拒收未完美通过的半成品！")
+                    return
+                
+                # 开始存入
+                if self.db.save_final_asset(t.name, p_key, state['sel'], edit_js.toPlainText()):
+                    QMessageBox.information(hdlg, "收容成功", f"🎉 [{t.name}] 的专属选择器和脚本已强绑定并封存为最终资产！")
+                    hdlg.accept()
+                else:
+                    QMessageBox.critical(hdlg, "失败", "存入数据库时发生异常。")
+
+            btn_save_curr.clicked.connect(do_verify_and_save)
+            hlay.addWidget(btn_save_curr)
+            
+            table = QTableWidget(0, 5)
+            table.setHorizontalHeaderLabels(["生成时间", "控件名称", "归属 (Profile)", "钥匙 (Selector)", "操作"])
+            table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            
+            for item in assets:
+                row = table.rowCount()
+                table.insertRow(row)
+                table.setItem(row, 0, QTableWidgetItem(item.get("created_at", "")))
+                table.setItem(row, 1, QTableWidgetItem(item.get("task_name", "")))
+                table.setItem(row, 2, QTableWidgetItem(item.get("profile_key", "")))
+                table.setItem(row, 3, QTableWidgetItem(item.get("selector", "")))
+                
+                btn_lay = QHBoxLayout()
+                btn_lay.setContentsMargins(0, 0, 0, 0)
+                
+                btn_load = QPushButton("⬇️ 载入")
+                def make_load(val_sel, val_script):
+                    return lambda: [
+                        state.update({"sel": val_sel}),
+                        edit_js.setPlainText(val_script),
+                        QMessageBox.information(hdlg, "加载成功", "历史资产钥匙与脚本已热加载！"),
+                        hdlg.accept()
+                    ]
+                btn_load.clicked.connect(make_load(item.get("selector", ""), item.get("script_content", "")))
+                
+                btn_copy = QPushButton("📋 对接GPT")
+                def make_copy(val):
+                    return lambda: [
+                        QApplication.clipboard().setText(json.dumps(val, ensure_ascii=False, indent=2)),
+                        QMessageBox.information(hdlg, "已复制", "单条资产标准 JSON 已置入剪贴板，可直接发给 GPT。")
+                    ]
+                btn_copy.clicked.connect(make_copy(item))
+                
+                cell_widget = QWidget()
+                cell_widget.setLayout(btn_lay)
+                btn_lay.addWidget(btn_load)
+                btn_lay.addWidget(btn_copy)
+                table.setCellWidget(row, 4, cell_widget)
+                
+            if table.rowCount() == 0: hlay.addWidget(QLabel("暂无已封存的最终资产。"))
+            hlay.addWidget(table)
+            
+            btn_copy_all = QPushButton("📋 将全盘资产导出为 JSON 给 GPT")
+            btn_copy_all.clicked.connect(lambda: QApplication.clipboard().setText(json.dumps(assets, ensure_ascii=False, indent=2)))
+            hlay.addWidget(btn_copy_all)
+            
+            hdlg.exec()
+
         btn_history.clicked.connect(show_history)
+        btn_final_asset.clicked.connect(show_final_assets)
+        
         lay_ctx.addWidget(btn_cpy_raw)
         lay_ctx.addWidget(btn_cpy_key)
         lay_ctx.addWidget(btn_history)
+        lay_ctx.addWidget(btn_final_asset)
         lay.addWidget(gb_ctx)
         
         gb_dyn = QGroupBox("🎯 动态质检与日志区")
@@ -1421,7 +1509,6 @@ class WebTiquConsole(QMainWindow):
         lay_right = QVBoxLayout(right_pane)
         lay_right.setContentsMargins(0, 0, 0, 0)
         
-        # 【核心落地：三维联合主键配置区】
         gb_profile = QGroupBox("🛠️ 运行脚本方案归属 (Profile Key)")
         lay_profile = QHBoxLayout(gb_profile)
         lay_profile.setContentsMargins(5, 5, 5, 5)
@@ -1439,7 +1526,6 @@ class WebTiquConsole(QMainWindow):
         lay_profile.addWidget(edit_role)
         lay_right.addWidget(gb_profile)
 
-        # 当主键组合发生变化时，尝试重新加载脚本
         cmb_site.currentTextChanged.connect(lambda: update_js(table_modes.currentRow()))
         cmb_page.currentTextChanged.connect(lambda: update_js(table_modes.currentRow()))
         edit_role.textChanged.connect(lambda: update_js(table_modes.currentRow()))
@@ -1452,7 +1538,8 @@ class WebTiquConsole(QMainWindow):
         btn_cpy_js = QPushButton("📋 复制本段脚本")
         btn_cpy_js.clicked.connect(lambda: QApplication.clipboard().setText(edit_js.toPlainText()))
         
-        btn_save_js = QPushButton("💾 保存并绑定当前专属方案")
+        # 【核心落地 3：修改按钮名称】
+        btn_save_js = QPushButton("💾 指定为控件专属脚本")
         btn_save_js.setStyleSheet("background-color: #e1bee7; font-weight: bold;")
         def save_custom_script():
             p_key = get_current_profile_key()
@@ -1498,7 +1585,6 @@ class WebTiquConsole(QMainWindow):
                     except: pass
                 combo_pages.setEnabled(True)
             else:
-                # 这里不再给“暂无”占位；没有页面时保持等待态，由加载弹窗引导用户
                 combo_pages.addItem("⏳ 等待检测到已打开的网页标签页…")
                 combo_pages.setEnabled(False)
 
@@ -1524,10 +1610,8 @@ class WebTiquConsole(QMainWindow):
             def check_pages_progress():
                 if getattr(self, "_wait_pages_cancelled", False):
                     self._is_refreshing = False
-                    try:
-                        loading.close()
-                    except:
-                        pass
+                    try: loading.close()
+                    except: pass
                     combo_pages.clear()
                     combo_pages.addItem("⏸ 已取消等待（可点右侧刷新重试）")
                     combo_pages.setEnabled(True)
@@ -1535,20 +1619,14 @@ class WebTiquConsole(QMainWindow):
 
                 if getattr(self, '_pages_updated', False):
                     self._is_refreshing = False
-                    try:
-                        loading.close()
-                    except:
-                        pass
+                    try: loading.close()
+                    except: pass
                     refresh_pages_ui()
                 else:
                     check_pages_progress.attempts += 1
-                    # 用户要求：不要“暂无网页”，而是持续等待直到出现可用标签页
                     if check_pages_progress.attempts % 8 == 0:
-                        try:
-                            loading.setLabelText("未检测到已打开的网页标签页…请先打开目标网页（持续等待中）")
-                        except:
-                            pass
-                    # 周期性重新发起 LIST_PAGES，避免只等一次结果
+                        try: loading.setLabelText("未检测到已打开的网页标签页…请先打开目标网页（持续等待中）")
+                        except: pass
                     if check_pages_progress.attempts % 10 == 0:
                         self._pages_updated = False
                         self.worker.cmd_queue.put(("LIST_PAGES", ""))
@@ -1580,11 +1658,9 @@ class WebTiquConsole(QMainWindow):
                 text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空将强制使用隐藏特征码测试)：")
                 if not ok: return
                 
-                # 严格模式判定和清理输入
                 safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n') if text else ""
                 mode_str = "inject_user_text" if text else "verify_only"
                 
-                # 双重保险：替换常量
                 js_script = js_script.replace('__WEBTiqu_REQ_TEXT__', safe_text)
                 js_script = js_script.replace('__WEBTiqu_MODE_FLAG__', mode_str)
             
@@ -1628,7 +1704,6 @@ class WebTiquConsole(QMainWindow):
             
             p_key = get_current_profile_key()
             profile = VALIDATION_PROFILES.get(p_key, {})
-            # 动态查表：默认全硬核，如果表里配置了，以表为准
             hard_checks = profile.get("hard_checks", ["exists", "visible", "clickable", "editable", "text_readable"])
             
             for i in range(table_modes.rowCount()):
@@ -1641,7 +1716,6 @@ class WebTiquConsole(QMainWindow):
                 if mode_en in test_result_json:
                     test_result_json[mode_en] = is_passed
                 
-                # 【核心落地：动态降维校验】只有被查表定义为 hard_checks 里的失败，才会一票否决
                 if not is_passed and mode_en in hard_checks:
                     accepted = False
             
