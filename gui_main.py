@@ -985,6 +985,8 @@ class WebTiquConsole(QMainWindow):
 
     def on_pages_listed(self, page_list):
         self.process_cmd_result("PAGES_LIST", page_list if page_list is not None else [])
+        if getattr(self, '_suppress_page_picker_dialog', False):
+            return
         if not page_list:
             return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
         choice_strings = []
@@ -1001,12 +1003,13 @@ class WebTiquConsole(QMainWindow):
             self.worker.cmd_queue.put(("BIND_PAGE", idx))
 
     def test_captured_node(self, tid):
-        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QProgressDialog, QCheckBox
+        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QCheckBox
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
         import json, time, html, re
         
         t = next((x for x in self.payload.tasks if x.id == tid), None)
+        
         ai_json_str = t.note if t.note and (t.note.startswith('{') or t.note.startswith('[')) else "{}"
         fallback_sel = (t.final_selector or "").strip() or (t.raw_path or "").strip()
         if not fallback_sel: return QMessageBox.warning(self, "警告", "没有选择器可测试！")
@@ -1014,8 +1017,10 @@ class WebTiquConsole(QMainWindow):
         ai_data = {}
         try: 
             parsed = json.loads(ai_json_str)
-            if isinstance(parsed, list) and len(parsed) > 0: ai_data = parsed[0]
-            elif isinstance(parsed, dict): ai_data = parsed
+            if isinstance(parsed, list) and len(parsed) > 0:
+                ai_data = parsed[0]
+            elif isinstance(parsed, dict):
+                ai_data = parsed
         except: pass
         
         state = {
@@ -1025,13 +1030,13 @@ class WebTiquConsole(QMainWindow):
         }
         
         test_snapshots = {}
+        self._suppress_page_picker_dialog = True
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
         dlg.resize(1200, 850)
         lay = QVBoxLayout(dlg)
         
-        # 0. 增加窗口置顶控制
         top_bar = QHBoxLayout()
         chk_top = QCheckBox("📌 验收窗体始终置顶")
         chk_top.setChecked(False)
@@ -1179,10 +1184,12 @@ class WebTiquConsole(QMainWindow):
             state["ai_data"] = new_data
             state["sel"] = new_data.get("normalized_selector", fallback_sel)
             state["sel_type"] = new_data.get("selector_type", "")
+            
             row = table_modes.currentRow()
             if row >= 0:
                 en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
                 edit_js.setPlainText(get_js(en))
+                
             for i in range(table_modes.rowCount()):
                 table_modes.item(i, 1).setText("待测")
                 table_modes.item(i, 1).setForeground(QBrush(QColor("black")))
@@ -1341,7 +1348,7 @@ class WebTiquConsole(QMainWindow):
         lay_dyn.addWidget(right_pane, stretch=5)
         lay.addWidget(gb_dyn, stretch=4)
 
-        # 3. 网页连接工具栏
+        # 3. 网页连接工具栏 (已移除阻塞弹窗，改为下拉框静默获取)
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
@@ -1374,36 +1381,34 @@ class WebTiquConsole(QMainWindow):
             self._is_refreshing = True
             
             combo_pages.clear()
-            combo_pages.addItem("⏳ 正在获取网页列表...")
+            combo_pages.addItem("⏳ 正在后台连接 9222 并获取网页列表，请稍候...")
             combo_pages.setEnabled(False)
             
-            pdlg = QProgressDialog("正在通过 9222 端口获取浏览器页面列表...", None, 0, 0, dlg)
-            pdlg.setWindowTitle("刷新网页列表进度")
-            pdlg.setWindowModality(Qt.WindowModality.WindowModal)
-            pdlg.setMinimumDuration(0)
-            pdlg.show()
-
-            self.available_pages = []
-            self._pages_updated = False  # 刷新前重置底层同步锁
-            self.worker.cmd_queue.put(("LIST_PAGES", ""))
+            def request_pages_once():
+                if not hasattr(self, 'worker') or not self.worker.isRunning():
+                    self.start_worker()
+                    return
+                self.available_pages = []
+                self._pages_updated = False
+                self.worker.cmd_queue.put(("LIST_PAGES", ""))
 
             def check_pages_progress():
-                # 【核心修复】：不再用 len(pages)>0 判断，直接听从底层状态锁，解决空列表挂起与界面撕裂问题
-                if getattr(self, '_pages_updated', False):
+                if not dlg.isVisible():
                     self._is_refreshing = False
-                    pdlg.accept()
+                    return
+                if getattr(self, '_pages_updated', False) and hasattr(self, 'available_pages') and self.available_pages:
+                    self._is_refreshing = False
                     refresh_pages_ui()
                 else:
-                    check_pages_progress.attempts += 1
-                    if check_pages_progress.attempts > 15: # 3秒超时保护
-                        self._is_refreshing = False
-                        pdlg.accept()
-                        refresh_pages_ui()
-                    else:
-                        QTimer.singleShot(200, check_pages_progress)
+                    if getattr(self, '_pages_updated', False) and (not hasattr(self, 'available_pages') or not self.available_pages):
+                        combo_pages.clear()
+                        combo_pages.addItem("⏳ 已连接 9222，当前无可用标签页，持续重试中...")
+                        combo_pages.setEnabled(False)
+                    request_pages_once()
+                    QTimer.singleShot(600, check_pages_progress)
 
-            check_pages_progress.attempts = 0
-            QTimer.singleShot(200, check_pages_progress)
+            request_pages_once()
+            QTimer.singleShot(300, check_pages_progress)
 
         btn_refresh = QPushButton("🔄 刷新网页列表")
         btn_refresh.clicked.connect(trigger_refresh_with_progress)
@@ -1467,8 +1472,27 @@ class WebTiquConsole(QMainWindow):
         
         def do_copy_all():
             chk_res = []
+            test_result_json = {"exists": False, "visible": False, "clickable": False, "editable": False, "text_readable": False}
+            accepted = True
+            
             for i in range(table_modes.rowCount()):
-                chk_res.append(f" - [{table_modes.item(i, 0).text()}] 状态: {table_modes.item(i, 1).text()}")
+                mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
+                mode_name = table_modes.item(i, 0).text()
+                status_text = table_modes.item(i, 1).text()
+                chk_res.append(f" - [{mode_name}] 状态: {status_text}")
+                
+                is_passed = "✅" in status_text
+                if mode_en in test_result_json:
+                    test_result_json[mode_en] = is_passed
+                if not is_passed:
+                    accepted = False
+            
+            # 【全新增加：生成标准验收协议 JSON】
+            standard_validation_result = {
+                "role_name": t.name,
+                "test_result": test_result_json,
+                "accepted": accepted
+            }
             
             hist_str = ""
             try:
@@ -1500,16 +1524,17 @@ class WebTiquConsole(QMainWindow):
             except: pass
 
             all_info = f"【当前页面全案整合信息】\n\n"
-            all_info += f"=== 1. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False, indent=2)}\n\n"
-            all_info += f"=== 2. 当前装配钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False, indent=2)}\n\n"
-            all_info += f"=== 3. 验收结果表 ===\n" + "\n".join(chk_res) + "\n\n"
-            all_info += f"=== 4. 当前运行脚本 (JS) ===\n{edit_js.toPlainText()}\n\n"
-            all_info += f"=== 5. 实时运行日志 ===\n{log_panel.toPlainText()}\n\n"
+            all_info += f"=== 1. 标准验收协议 (Validation Protocol) ===\n{json.dumps(standard_validation_result, ensure_ascii=False, indent=2)}\n\n"
+            all_info += f"=== 2. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False, indent=2)}\n\n"
+            all_info += f"=== 3. 当前装配钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False, indent=2)}\n\n"
+            all_info += f"=== 4. 验收结果明细表 ===\n" + "\n".join(chk_res) + "\n\n"
+            all_info += f"=== 5. 当前运行脚本 (JS) ===\n{edit_js.toPlainText()}\n\n"
+            all_info += f"=== 6. 实时运行日志 ===\n{log_panel.toPlainText()}\n\n"
             if hist_str:
-                all_info += f"=== 6. AI 历史记录 ===\n{hist_str}\n\n"
+                all_info += f"=== 7. AI 历史记录 ===\n{hist_str}\n\n"
             
             QApplication.clipboard().setText(all_info)
-            QMessageBox.information(dlg, "复制成功", "已将【原始数据 + 当前钥匙 + 验收状态 + 实时日志 + 历史记录 + 当前JS脚本】全量打包至剪贴板！")
+            QMessageBox.information(dlg, "复制成功", "已将【标准验收协议 + 原始数据 + 当前钥匙 + 验收状态 + 实时日志 + 历史记录 + 当前JS脚本】全量打包至剪贴板！")
 
         btn_copy_all.clicked.connect(do_copy_all)
 
@@ -1563,7 +1588,6 @@ class WebTiquConsole(QMainWindow):
                     hist_keys_text = "\n".join(unique_h[-3:])
             except: pass
             
-            # 【核心实施：注入标准钥匙协议】
             sys_instruct = """你现在是自动化母系统的标准控件钥匙生成器。
 你之前提供的钥匙在本地验收中失败。请根据以下修钥匙协议（原始生肉和报错反馈）重新提炼。
 【严格钥匙协议】：必须返回一个 JSON 数组格式！每个对象必须严格包含以下字段：
@@ -1579,7 +1603,6 @@ class WebTiquConsole(QMainWindow):
 }
 请不要输出 markdown，直接返回纯 JSON 数组！"""
 
-            # 【核心实施：注入标准修钥匙请求协议】
             payload_content = f"=== [修钥匙协议] 1. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False)}\n\n"
             if hist_keys_text:
                 payload_content += f"=== [修钥匙协议] 2. 历史避坑记录 (请避免重复错误) ===\n{hist_keys_text}\n\n"
@@ -1646,6 +1669,7 @@ class WebTiquConsole(QMainWindow):
 
         def on_dialog_closed():
             self._active_test_callback = None
+            self._suppress_page_picker_dialog = False
             self.worker.cmd_queue.put(("EXECUTE_TEST_JS", "(() => { document.querySelectorAll('.webtiqu-highlight').forEach(e => { e.style.outline=''; e.style.backgroundColor=''; e.classList.remove('webtiqu-highlight'); }); return {success: true, details: {silent: true}}; })();"))
             
         dlg.finished.connect(on_dialog_closed)
