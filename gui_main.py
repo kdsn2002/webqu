@@ -11,7 +11,7 @@ from dataclasses import asdict
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QPushButton, QLabel, QMessageBox, QDialog, QTextEdit, QFormLayout, 
                              QLineEdit, QSplitter, QInputDialog, QTableWidget, QTableWidgetItem, 
-                             QHeaderView, QAbstractItemView, QListWidget, QTabWidget, QComboBox, QCheckBox)
+                             QHeaderView, QAbstractItemView, QListWidget, QTabWidget, QComboBox, QCheckBox, QSizePolicy)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings, QTimer
 from PyQt6.QtGui import QColor, QBrush, QFont
 
@@ -158,8 +158,13 @@ class PlaywrightWorker(QThread):
                                         if not pg.url.startswith('chrome://') and not pg.url.startswith('chrome-extension://') and not pg.url.startswith('edge://'):
                                             self.available_pages.append(pg)
                                             
-                                titles = [f"[{i}] {pg.title()[:20]}... - {pg.url[:40]}" for i, pg in enumerate(self.available_pages)]
-                                self.pages_listed.emit(titles)
+                                snap = []
+                                for pg in self.available_pages:
+                                    try:
+                                        snap.append({"title": (pg.title() or ""), "url": (pg.url or "")})
+                                    except Exception:
+                                        snap.append({"title": "(无法读取)", "url": ""})
+                                self.pages_listed.emit(snap)
                                 
                             elif act == "BIND_PAGE":
                                 idx = int(cmd[1])
@@ -310,7 +315,9 @@ class WebTiquConsole(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("webqu 控制塔 (五车间流水线版)")
-        self.resize(950, 850); self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self.resize(950, 850)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+        self._pages_updated = False
         self.db = TaskDBManager()
         self.payload = self.db.load_payload(self.db.get_last_active_site())
         if not self.payload: self.payload = TaskPayload("default", "", "", "", [], PageMaterial(), ExportMeta())
@@ -393,16 +400,16 @@ class WebTiquConsole(QMainWindow):
         self.btn_conn = QPushButton("🔄 重连浏览器"); self.btn_conn.clicked.connect(self.start_worker)
         self.btn_history = QPushButton("🗄️ API 历史"); self.btn_history.clicked.connect(self.open_history)
         self.btn_api = QPushButton("⚙️ API 配置"); self.btn_api.clicked.connect(self.open_api_settings)
-        self.chk_topmost = QCheckBox("📌 控制塔始终置顶")
-        self.chk_topmost.setChecked(False) # 默认不置顶
+        self.chk_main_topmost = QCheckBox("📌 控制塔始终置顶")
+        self.chk_main_topmost.setChecked(False)
         def toggle_main_topmost(state):
             if state: self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
             else: self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
             self.show()
-        self.chk_topmost.stateChanged.connect(toggle_main_topmost)
+        self.chk_main_topmost.stateChanged.connect(toggle_main_topmost)
         top_lay.addWidget(self.btn_chrome); top_lay.addWidget(self.btn_conn)
         top_lay.addWidget(self.btn_history); top_lay.addWidget(self.btn_api)
-        top_lay.addWidget(self.chk_topmost)
+        top_lay.addWidget(self.chk_main_topmost)
         main_layout.addLayout(top_lay)
 
         header_lay = QHBoxLayout()
@@ -441,6 +448,11 @@ class WebTiquConsole(QMainWindow):
         self.btn_bind_page.setStyleSheet("background-color: #e3f2fd; font-weight: bold;")
         self.btn_bind_page.clicked.connect(self.request_page_list)
         
+        self.combo_pages = QComboBox()
+        self.combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.combo_pages.setMinimumWidth(200)
+        self.combo_pages.addItem("— 页面列表未刷新 —")
+        
         self.page_info_btn = QPushButton("🔗 页面: 未连接")
         self.page_info_btn.setStyleSheet("color: gray; font-weight: bold; border: none; text-align: left; padding: 0px;")
         self.page_info_btn.setFlat(True)
@@ -451,6 +463,7 @@ class WebTiquConsole(QMainWindow):
         status_bar_lay.addWidget(self.status_btn)
         status_bar_lay.addStretch()
         status_bar_lay.addWidget(self.btn_bind_page)
+        status_bar_lay.addWidget(self.combo_pages, stretch=1)
         status_bar_lay.addWidget(self.page_info_btn)
         main_layout.addLayout(status_bar_lay)
 
@@ -944,14 +957,45 @@ class WebTiquConsole(QMainWindow):
     
     def request_page_list(self):
         if hasattr(self, 'worker') and self.worker.isRunning():
+            self._pages_updated = False
             self.worker.cmd_queue.put(("LIST_PAGES", None))
         else:
             self.start_worker()
             QMessageBox.information(self, "重连中", "后台端口已断开，现已自动发起重连，请一秒后重试切换！")
 
+    def process_cmd_result(self, cmd, data):
+        if cmd == "PAGES_LIST":
+            self.available_pages = data
+            self._pages_updated = True  # 【核心修复】：激活状态锁，通知所有子窗体数据已到达
+            self.combo_pages.clear()
+            if self.available_pages:
+                for i, pg in enumerate(self.available_pages):
+                    try:
+                        if isinstance(pg, dict):
+                            title = pg.get('title', '未知网页')
+                            url = pg.get('url', '')
+                        else:
+                            title = pg.title() if callable(getattr(pg, 'title', None)) else getattr(pg, 'title', '未知网页')
+                            url = getattr(pg, 'url', '')
+                        self.combo_pages.addItem(f"[{i}] {str(title)[:40]}... - {str(url)[:40]}", i)
+                    except: pass
+                self.update_status(f"✅ 已同步获取 {len(self.available_pages)} 个页面", "green")
+            else:
+                self.combo_pages.addItem("❌ 未获取到可用网页")
+
     def on_pages_listed(self, page_list):
-        if not page_list: return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
-        choice, ok = QInputDialog.getItem(self, "绑定浏览器标签页", "请选择你要接管的网页窗口:", page_list, 0, False)
+        self.process_cmd_result("PAGES_LIST", page_list if page_list is not None else [])
+        if not page_list:
+            return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
+        choice_strings = []
+        for i, pg in enumerate(page_list):
+            if isinstance(pg, dict):
+                t = str(pg.get('title', '未知网页'))
+                u = str(pg.get('url', ''))
+                choice_strings.append(f"[{i}] {t[:20]}... - {u[:40]}")
+            else:
+                choice_strings.append(str(pg))
+        choice, ok = QInputDialog.getItem(self, "绑定浏览器标签页", "请选择你要接管的网页窗口:", choice_strings, 0, False)
         if ok and choice:
             idx = int(choice.split("]")[0][1:])
             self.worker.cmd_queue.put(("BIND_PAGE", idx))
@@ -1340,16 +1384,18 @@ class WebTiquConsole(QMainWindow):
             pdlg.show()
 
             self.available_pages = []
+            self._pages_updated = False  # 刷新前重置底层同步锁
             self.worker.cmd_queue.put(("LIST_PAGES", ""))
 
             def check_pages_progress():
-                if hasattr(self, 'available_pages') and len(self.available_pages) > 0:
+                # 【核心修复】：不再用 len(pages)>0 判断，直接听从底层状态锁，解决空列表挂起与界面撕裂问题
+                if getattr(self, '_pages_updated', False):
                     self._is_refreshing = False
                     pdlg.accept()
                     refresh_pages_ui()
                 else:
                     check_pages_progress.attempts += 1
-                    if check_pages_progress.attempts > 15: # 3秒超时
+                    if check_pages_progress.attempts > 15: # 3秒超时保护
                         self._is_refreshing = False
                         pdlg.accept()
                         refresh_pages_ui()
