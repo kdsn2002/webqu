@@ -107,17 +107,27 @@ class PlaywrightWorker(QThread):
         try:
             with sync_playwright() as p:
                 browser = None
-                for attempt in range(8):
+                warned = False
+                last_tip_ts = 0.0
+                while self.running and not browser:
                     try:
                         browser = p.chromium.connect_over_cdp("http://localhost:9222")
                         break
                     except Exception:
-                        if not self.running: return
-                        time.sleep(1) 
-                
-                if not browser:
-                    self.status_updated.emit("❌ 端口未开启或无可用浏览器 (点击看日志)", "red")
-                    self.error_logged.emit("Playwright 连接 CDP (http://localhost:9222) 失败。\n如果 Edge 占用了 9222 端口，而你又关闭了它，端口可能处于僵尸状态。建议任务管理器强制杀掉残留浏览器进程。")
+                        # 用户要求：不要直接报“检查 9222 端口”，而是静默等待直到连接成功
+                        now = time.time()
+                        if now - last_tip_ts > 2.5:
+                            self.status_updated.emit("⏳ 等待浏览器调试端口 9222 连接中…", "orange")
+                            last_tip_ts = now
+                        if not warned:
+                            # 仍记录一条可供点击查看的日志，但不弹阻断性提示
+                            self.error_logged.emit(
+                                "Playwright 暂未连接到 CDP (http://localhost:9222)，已进入等待模式。\n"
+                                "请确认 Chrome 已用 --remote-debugging-port=9222 启动；或端口被其它浏览器占用。"
+                            )
+                            warned = True
+                        time.sleep(1)
+                if not self.running:
                     return
 
                 try:
@@ -452,6 +462,11 @@ class WebTiquConsole(QMainWindow):
         self.combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_pages.setMinimumWidth(200)
         self.combo_pages.addItem("— 页面列表未刷新 —")
+        self.combo_pages.activated.connect(
+            lambda _idx: self.worker.cmd_queue.put(("BIND_PAGE", self.combo_pages.currentData()))
+            if hasattr(self, "worker") and self.worker and self.worker.isRunning() and self.combo_pages.currentData() is not None
+            else None
+        )
         
         self.page_info_btn = QPushButton("🔗 页面: 未连接")
         self.page_info_btn.setStyleSheet("color: gray; font-weight: bold; border: none; text-align: left; padding: 0px;")
@@ -981,29 +996,16 @@ class WebTiquConsole(QMainWindow):
                     except: pass
                 self.update_status(f"✅ 已同步获取 {len(self.available_pages)} 个页面", "green")
             else:
-                self.combo_pages.addItem("❌ 未获取到可用网页")
+                self.combo_pages.addItem("⏳ 暂无可用网页标签页（请先打开目标网页）")
 
     def on_pages_listed(self, page_list):
         self.process_cmd_result("PAGES_LIST", page_list if page_list is not None else [])
-        if getattr(self, '_suppress_page_picker_dialog', False):
-            return
-        if not page_list:
-            return QMessageBox.warning(self, "错误", "未找到任何打开的网页标签！")
-        choice_strings = []
-        for i, pg in enumerate(page_list):
-            if isinstance(pg, dict):
-                t = str(pg.get('title', '未知网页'))
-                u = str(pg.get('url', ''))
-                choice_strings.append(f"[{i}] {t[:20]}... - {u[:40]}")
-            else:
-                choice_strings.append(str(pg))
-        choice, ok = QInputDialog.getItem(self, "绑定浏览器标签页", "请选择你要接管的网页窗口:", choice_strings, 0, False)
-        if ok and choice:
-            idx = int(choice.split("]")[0][1:])
-            self.worker.cmd_queue.put(("BIND_PAGE", idx))
+        # 旧行为会弹出“绑定浏览器标签页”对话框，导致绑定流程重复。
+        # 现在统一：只刷新主界面/子窗体下拉列表；接管动作由下拉选择或显式按钮触发。
+        return
 
     def test_captured_node(self, tid):
-        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QCheckBox
+        from PyQt6.QtWidgets import QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QAbstractItemView, QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QLabel, QTextEdit, QDialog, QMessageBox, QApplication, QCheckBox, QLineEdit
         from PyQt6.QtGui import QBrush, QColor
         from PyQt6.QtCore import Qt, QTimer
         import json, time, html, re
@@ -1023,14 +1025,29 @@ class WebTiquConsole(QMainWindow):
                 ai_data = parsed
         except: pass
         
+        role_name_val = ai_data.get("role_name", t.name)
+
         state = {
             "sel": ai_data.get("normalized_selector", fallback_sel),
             "sel_type": ai_data.get("selector_type", ""),
             "ai_data": ai_data
         }
         
+        # 【核心落地：内置 GPT 的运行脚本方案表】
+        VALIDATION_PROFILES = {
+            "gpt.chat_page.composer_input": {
+                "forbidden_selectors": ["textarea[name='prompt-textarea']", ".wcDTda_prosemirror-parent", "#prompt-textarea p", "#prompt-textarea p.placeholder"],
+                "hard_checks": ["exists", "visible", "editable"],
+                "soft_checks": ["clickable", "text_readable"]
+            },
+            "gpt.chat_page.send_button": {
+                "forbidden_selectors": ["[data-testid='composer-footer-actions']", ".composer-footer", ".toolbar", "div[grid-area='footer']"],
+                "hard_checks": ["exists", "visible", "clickable"],
+                "soft_checks": ["text_readable", "editable"]
+            }
+        }
+        
         test_snapshots = {}
-        self._suppress_page_picker_dialog = True
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"🔬 控件专属透明验收室 - [{t.name}]")
@@ -1100,18 +1117,33 @@ class WebTiquConsole(QMainWindow):
         }} else result.msg = "不可点击 (被隐藏/禁用或拦截)";
     }} else if (check_mode === 'editable') {{
         let is_direct_editable = is_visible && !el.disabled && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
-        if (is_direct_editable) {{
-            passed = true;
-            result.msg = "节点直接可编辑 (原生 INPUT/TEXTAREA/contenteditable)";
+        
+        async function verifyInput(targetEl) {{
             let test_text = '__WEBTiqu_TEST_INPUT__';
-            if (test_text !== '__WEBTiqu_TEST_INPUT__') {{
-                try {{
-                    el.focus();
-                    if (el.isContentEditable) el.innerText = test_text; else el.value = test_text;
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    result.msg += "\\n✅ 已强行写入测试文本: " + test_text;
-                }} catch(e) {{ passed = false; result.msg = "强行写入失败: " + e.message; }}
-            }} else result.msg += " (本次未要求写入文本)";
+            if (test_text === '__WEBTiqu_TEST_INPUT__') {{
+                 test_text = 'WebTiqu_Verify_' + Math.random().toString(36).substring(7);
+            }}
+            try {{
+                targetEl.focus();
+                if (targetEl.isContentEditable) targetEl.innerText = test_text; else targetEl.value = test_text;
+                targetEl.dispatchEvent(new Event('input', {{ bubbles: true }})); 
+                targetEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                
+                await new Promise(r => requestAnimationFrame(r));
+                
+                let read_txt = targetEl.innerText || targetEl.value || targetEl.textContent || "";
+                if (read_txt.includes(test_text)) {{
+                     return {{ ok: true, msg: "\\n✅ 强制写入验证成功，框架已接管输入: " + test_text }};
+                }} else {{
+                     return {{ ok: false, msg: "\\n❌ 伪装失败：强行写入后无法回读，说明不是真正的底层输入点！" }};
+                }}
+            }} catch(e) {{ return {{ ok: false, msg: "\\n❌ 写入异常: " + e.message }}; }}
+        }}
+
+        if (is_direct_editable) {{
+            let verify_res = await verifyInput(el);
+            passed = verify_res.ok;
+            result.msg = "节点直接可编辑测试: " + verify_res.msg;
         }} else {{
             if (is_visible) {{
                 try {{
@@ -1123,23 +1155,18 @@ class WebTiquConsole(QMainWindow):
                     if (activeEl && el.contains(activeEl) && activeEl !== document.body) {{
                         let isActiveEditable = (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable || activeEl.getAttribute('role') === 'textbox');
                         if (isActiveEditable) {{
-                            passed = true;
-                            result.msg = "🚀 【行为穿透成功】壳不可编辑，但焦点已成功穿透至内部真输入层！";
+                            result.msg = "🚀 【行为穿透成功】找到内部输入层！";
                             result.effective_target_tag = activeEl.tagName;
                             result.effective_target_id = activeEl.id || "";
                             result.effective_target_class = activeEl.className || "";
                             result.effective_target_role = activeEl.getAttribute('role') || "";
                             result.effective_target_is_contenteditable = !!activeEl.isContentEditable;
                             try {{ result.effective_target_html_snapshot = activeEl.outerHTML.substring(0, 1500); }} catch(e){{}}
-                            
                             highlight_els = [activeEl];
                             
-                            let test_text = '__WEBTiqu_TEST_INPUT__';
-                            if (test_text !== '__WEBTiqu_TEST_INPUT__') {{
-                                if (activeEl.isContentEditable) activeEl.innerText = test_text; else activeEl.value = test_text;
-                                activeEl.dispatchEvent(new Event('input', {{ bubbles: true }})); activeEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                                result.msg += "\\n✅ 已将测试文本写入真实底层节点。";
-                            }}
+                            let verify_res = await verifyInput(activeEl);
+                            passed = verify_res.ok;
+                            result.msg += verify_res.msg;
                         }} else {{
                             passed = false; result.msg = "不可编辑 (穿透后，焦点落在不可编辑节点上: " + activeEl.tagName + ")";
                         }}
@@ -1180,15 +1207,41 @@ class WebTiquConsole(QMainWindow):
     return {{ success: passed, details: result }};
 }})();"""
 
+        def get_current_profile_key():
+            return f"{cmb_site.currentText()}.{cmb_page.currentText()}.{edit_role.text().strip()}"
+
+        def update_js(row):
+            if row < 0: return
+            en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            profile_key = get_current_profile_key()
+            
+            custom_script = self.db.load_validation_script(profile_key)
+            if custom_script:
+                injected_script = f"/* ⚡ 已自动加载 [{profile_key}] 专属方案脚本 */\n"
+                injected_script += f"const WEBTIQU_SEL = {json.dumps(state['sel'])};\n"
+                injected_script += f"const WEBTIQU_SEL_TYPE = '{state['sel_type']}';\n"
+                injected_script += f"const WEBTIQU_CHECK_MODE = '{en}';\n\n"
+                injected_script += custom_script
+                edit_js.setPlainText(injected_script)
+            else:
+                edit_js.setPlainText(get_js(en))
+
         def update_ui_with_new_key(new_data):
             state["ai_data"] = new_data
             state["sel"] = new_data.get("normalized_selector", fallback_sel)
             state["sel_type"] = new_data.get("selector_type", "")
             
+            new_role = new_data.get("role_name", "")
+            if new_role: edit_role.setText(new_role)
+            
+            # 【黑名单拦截预警】
+            curr_key = get_current_profile_key()
+            profile = VALIDATION_PROFILES.get(curr_key, {})
+            if "forbidden_selectors" in profile and state["sel"] in profile["forbidden_selectors"]:
+                QMessageBox.warning(dlg, "🚫 触发方案黑名单拦截", f"注意：AI 装配的钥匙 [{state['sel']}]\n已被该方案 ({curr_key}) 列入绝对禁用黑名单！\n请务必拒绝此钥匙并打回重验！")
+            
             row = table_modes.currentRow()
-            if row >= 0:
-                en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                edit_js.setPlainText(get_js(en))
+            if row >= 0: update_js(row)
                 
             for i in range(table_modes.rowCount()):
                 table_modes.item(i, 1).setText("待测")
@@ -1196,7 +1249,6 @@ class WebTiquConsole(QMainWindow):
                 table_modes.item(i, 2).setCheckState(Qt.CheckState.Unchecked)
             test_snapshots.clear()
 
-        # 1. 顶部操作区
         gb_ctx = QGroupBox("📦 节点数据与历史操作")
         lay_ctx = QHBoxLayout(gb_ctx)
         btn_cpy_raw = QPushButton("📋 复制原始证据")
@@ -1262,7 +1314,6 @@ class WebTiquConsole(QMainWindow):
         lay_ctx.addWidget(btn_history)
         lay.addWidget(gb_ctx)
         
-        # 2. 动态质检与日志区
         gb_dyn = QGroupBox("🎯 动态质检与日志区")
         lay_dyn = QHBoxLayout(gb_dyn)
         
@@ -1330,32 +1381,68 @@ class WebTiquConsole(QMainWindow):
         right_pane = QWidget()
         lay_right = QVBoxLayout(right_pane)
         lay_right.setContentsMargins(0, 0, 0, 0)
-        edit_js.setStyleSheet("font-family: Consolas; background: #2b2b2b; color: #a9b7c6; font-size: 13px;")
         
-        def update_js(row):
-            if row < 0: return
-            en = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
-            edit_js.setPlainText(get_js(en))
-            
+        # 【核心落地：三维联合主键配置区】
+        gb_profile = QGroupBox("🛠️ 运行脚本方案归属 (Profile Key)")
+        lay_profile = QHBoxLayout(gb_profile)
+        lay_profile.setContentsMargins(5, 5, 5, 5)
+        cmb_site = QComboBox()
+        cmb_site.addItems(["gpt", "gemini", "claude", "other"])
+        cmb_page = QComboBox()
+        cmb_page.addItems(["chat_page", "list_page", "codex_page", "other"])
+        edit_role = QLineEdit(role_name_val)
+        edit_role.setPlaceholderText("输入角色名,如 composer_input")
+        lay_profile.addWidget(QLabel("站点:"))
+        lay_profile.addWidget(cmb_site)
+        lay_profile.addWidget(QLabel("页面:"))
+        lay_profile.addWidget(cmb_page)
+        lay_profile.addWidget(QLabel("角色:"))
+        lay_profile.addWidget(edit_role)
+        lay_right.addWidget(gb_profile)
+
+        # 当主键组合发生变化时，尝试重新加载脚本
+        cmb_site.currentTextChanged.connect(lambda: update_js(table_modes.currentRow()))
+        cmb_page.currentTextChanged.connect(lambda: update_js(table_modes.currentRow()))
+        edit_role.textChanged.connect(lambda: update_js(table_modes.currentRow()))
+
+        edit_js = QTextEdit()
+        edit_js.setStyleSheet("font-family: Consolas; background: #2b2b2b; color: #a9b7c6; font-size: 13px;")
         table_modes.currentCellChanged.connect(lambda r, c, pr, pc: update_js(r))
+        
+        btn_lay_js = QHBoxLayout()
         btn_cpy_js = QPushButton("📋 复制本段脚本")
         btn_cpy_js.clicked.connect(lambda: QApplication.clipboard().setText(edit_js.toPlainText()))
-        lay_right.addWidget(QLabel("📝 专属探测脚本 (执行前可编辑):"))
+        
+        btn_save_js = QPushButton("💾 保存并绑定当前专属方案")
+        btn_save_js.setStyleSheet("background-color: #e1bee7; font-weight: bold;")
+        def save_custom_script():
+            p_key = get_current_profile_key()
+            if self.db.save_validation_script(p_key, edit_js.toPlainText()):
+                QMessageBox.information(dlg, "保存成功", f"方案 [{p_key}] 的专属验证模板已固化！")
+            else:
+                QMessageBox.critical(dlg, "保存失败", "验证模板保存至数据库失败。")
+        btn_save_js.clicked.connect(save_custom_script)
+        
+        btn_lay_js.addWidget(btn_cpy_js)
+        btn_lay_js.addWidget(btn_save_js)
+        
+        lay_right.addWidget(QLabel("📝 验证执行脚本 (支持手动覆写):"))
         lay_right.addWidget(edit_js)
-        lay_right.addWidget(btn_cpy_js)
+        lay_right.addLayout(btn_lay_js)
         
         lay_dyn.addWidget(left_pane, stretch=5)
         lay_dyn.addWidget(right_pane, stretch=5)
         lay.addWidget(gb_dyn, stretch=4)
 
-        # 3. 网页连接工具栏 (已移除阻塞弹窗，改为下拉框静默获取)
         gb_web = QGroupBox("🌐 目标网页连接与接管")
         lay_web = QHBoxLayout(gb_web)
         lay_web.addWidget(QLabel("当前可用网页："))
         
-        from PyQt6.QtWidgets import QSizePolicy
+        from PyQt6.QtWidgets import QSizePolicy, QProgressDialog
         combo_pages = QComboBox()
         combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        combo_pages.setEnabled(False)
+        combo_pages.addItem("⏳ 正在获取 9222 页面列表…")
         
         def refresh_pages_ui():
             combo_pages.clear()
@@ -1372,43 +1459,63 @@ class WebTiquConsole(QMainWindow):
                     except: pass
                 combo_pages.setEnabled(True)
             else:
-                combo_pages.addItem("❌ 未获取到网页，请检查 9222 端口")
-                combo_pages.setEnabled(True)
+                # 这里不再给“暂无”占位；没有页面时保持等待态，由加载弹窗引导用户
+                combo_pages.addItem("⏳ 等待检测到已打开的网页标签页…")
+                combo_pages.setEnabled(False)
 
         self._is_refreshing = False
         def trigger_refresh_with_progress():
             if getattr(self, '_is_refreshing', False): return
             self._is_refreshing = True
-            
-            combo_pages.clear()
-            combo_pages.addItem("⏳ 正在后台连接 9222 并获取网页列表，请稍候...")
-            combo_pages.setEnabled(False)
-            
-            def request_pages_once():
-                if not hasattr(self, 'worker') or not self.worker.isRunning():
-                    self.start_worker()
-                    return
-                self.available_pages = []
-                self._pages_updated = False
-                self.worker.cmd_queue.put(("LIST_PAGES", ""))
+            self._wait_pages_cancelled = False
+
+            loading = QProgressDialog("正在获取 9222 页面列表…", "取消等待", 0, 0, dlg)
+            loading.setWindowTitle("加载中")
+            loading.setWindowModality(Qt.WindowModality.ApplicationModal)
+            loading.setMinimumDuration(0)
+            loading.setAutoClose(True)
+            loading.setAutoReset(True)
+            loading.canceled.connect(lambda: setattr(self, "_wait_pages_cancelled", True))
+            loading.show()
+
+            self.available_pages = []
+            self._pages_updated = False
+            self.worker.cmd_queue.put(("LIST_PAGES", ""))
 
             def check_pages_progress():
-                if not dlg.isVisible():
+                if getattr(self, "_wait_pages_cancelled", False):
                     self._is_refreshing = False
+                    try:
+                        loading.close()
+                    except:
+                        pass
+                    combo_pages.clear()
+                    combo_pages.addItem("⏸ 已取消等待（可点右侧刷新重试）")
+                    combo_pages.setEnabled(True)
                     return
-                if getattr(self, '_pages_updated', False) and hasattr(self, 'available_pages') and self.available_pages:
+
+                if getattr(self, '_pages_updated', False):
                     self._is_refreshing = False
+                    try:
+                        loading.close()
+                    except:
+                        pass
                     refresh_pages_ui()
                 else:
-                    if getattr(self, '_pages_updated', False) and (not hasattr(self, 'available_pages') or not self.available_pages):
-                        combo_pages.clear()
-                        combo_pages.addItem("⏳ 已连接 9222，当前无可用标签页，持续重试中...")
-                        combo_pages.setEnabled(False)
-                    request_pages_once()
-                    QTimer.singleShot(600, check_pages_progress)
-
-            request_pages_once()
-            QTimer.singleShot(300, check_pages_progress)
+                    check_pages_progress.attempts += 1
+                    # 用户要求：不要“暂无网页”，而是持续等待直到出现可用标签页
+                    if check_pages_progress.attempts % 8 == 0:
+                        try:
+                            loading.setLabelText("未检测到已打开的网页标签页…请先打开目标网页（持续等待中）")
+                        except:
+                            pass
+                    # 周期性重新发起 LIST_PAGES，避免只等一次结果
+                    if check_pages_progress.attempts % 10 == 0:
+                        self._pages_updated = False
+                        self.worker.cmd_queue.put(("LIST_PAGES", ""))
+                    QTimer.singleShot(250, check_pages_progress)
+            check_pages_progress.attempts = 0
+            QTimer.singleShot(200, check_pages_progress)
 
         btn_refresh = QPushButton("🔄 刷新网页列表")
         btn_refresh.clicked.connect(trigger_refresh_with_progress)
@@ -1431,7 +1538,7 @@ class WebTiquConsole(QMainWindow):
             active_mode = table_modes.item(row, 0).data(Qt.ItemDataRole.UserRole)
             
             if active_mode == "editable":
-                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空则只测状态不写入)：")
+                text, ok = QInputDialog.getText(dlg, "强行输入探测", "请输入测试文字 (留空将强制使用隐藏特征码测试)：")
                 if not ok: return
                 if text:
                     safe_text = text.replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n')
@@ -1475,8 +1582,10 @@ class WebTiquConsole(QMainWindow):
             test_result_json = {"exists": False, "visible": False, "clickable": False, "editable": False, "text_readable": False}
             accepted = True
             
-            # 【核心修正2】：role_name 必须提取自 AI 数据，不再使用 t.name(节点中文名)
-            role_name_val = state.get("ai_data", {}).get("role_name", t.name)
+            p_key = get_current_profile_key()
+            profile = VALIDATION_PROFILES.get(p_key, {})
+            # 动态查表：默认全硬核，如果表里配置了，以表为准
+            hard_checks = profile.get("hard_checks", ["exists", "visible", "clickable", "editable", "text_readable"])
             
             for i in range(table_modes.rowCount()):
                 mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
@@ -1488,15 +1597,13 @@ class WebTiquConsole(QMainWindow):
                 if mode_en in test_result_json:
                     test_result_json[mode_en] = is_passed
                 
-                if not is_passed:
-                    # 【核心修正1】：对输入框角色，text_readable 仅为软指标，不影响总体验收
-                    if role_name_val in ["composer_input", "输入框"] and mode_en == "text_readable":
-                        pass 
-                    else:
-                        accepted = False
+                # 【核心落地：动态降维校验】只有被查表定义为 hard_checks 里的失败，才会一票否决
+                if not is_passed and mode_en in hard_checks:
+                    accepted = False
             
             standard_validation_result = {
-                "role_name": role_name_val,
+                "profile_key": p_key,
+                "role_name": edit_role.text().strip(),
                 "test_result": test_result_json,
                 "accepted": accepted
             }
@@ -1524,14 +1631,12 @@ class WebTiquConsole(QMainWindow):
                     unique_h = []
                     seen = set()
                     for h in reversed(history_list):
-                        if h not in seen:
-                            seen.add(h)
-                            unique_h.insert(0, h)
+                        if h not in seen: seen.add(h); unique_h.insert(0, h)
                     hist_str = "\n".join(unique_h)
             except: pass
 
             all_info = f"【当前页面全案整合信息】\n\n"
-            all_info += f"=== 1. 标准验收协议 (Validation Protocol) ===\n{json.dumps(standard_validation_result, ensure_ascii=False, indent=2)}\n\n"
+            all_info += f"=== 1. 标准验收协议 (基于方案 {p_key}) ===\n{json.dumps(standard_validation_result, ensure_ascii=False, indent=2)}\n\n"
             all_info += f"=== 2. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False, indent=2)}\n\n"
             all_info += f"=== 3. 当前装配钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False, indent=2)}\n\n"
             all_info += f"=== 4. 验收结果明细表 ===\n" + "\n".join(chk_res) + "\n\n"
@@ -1551,7 +1656,9 @@ class WebTiquConsole(QMainWindow):
             accepted = True
             has_error_checked = False
             
-            role_name_val = state.get("ai_data", {}).get("role_name", t.name)
+            p_key = get_current_profile_key()
+            profile = VALIDATION_PROFILES.get(p_key, {})
+            hard_checks = profile.get("hard_checks", ["exists", "visible", "clickable", "editable", "text_readable"])
             
             for i in range(table_modes.rowCount()):
                 mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
@@ -1563,11 +1670,8 @@ class WebTiquConsole(QMainWindow):
                 if mode_en in test_result_json:
                     test_result_json[mode_en] = is_passed
                 
-                if not is_passed:
-                    if role_name_val in ["composer_input", "输入框"] and mode_en == "text_readable":
-                        pass
-                    else:
-                        accepted = False
+                if not is_passed and mode_en in hard_checks:
+                    accepted = False
                 
                 if table_modes.item(i, 2).checkState() == Qt.CheckState.Checked:
                     has_error_checked = True
@@ -1577,7 +1681,8 @@ class WebTiquConsole(QMainWindow):
                 if ans != QMessageBox.StandardButton.Yes: return
             
             standard_validation_result = {
-                "role_name": role_name_val,
+                "profile_key": p_key,
+                "role_name": edit_role.text().strip(),
                 "test_result": test_result_json,
                 "accepted": accepted
             }
@@ -1605,14 +1710,12 @@ class WebTiquConsole(QMainWindow):
                     unique_h = []
                     seen = set()
                     for h in reversed(history_list):
-                        if h not in seen:
-                            seen.add(h)
-                            unique_h.insert(0, h)
+                        if h not in seen: seen.add(h); unique_h.insert(0, h)
                     hist_str = "\n".join(unique_h)
             except: pass
 
             payload_content = f"【当前页面全案整合反馈】\n\n"
-            payload_content += f"=== 1. 标准验收协议 (Validation Protocol) ===\n{json.dumps(standard_validation_result, ensure_ascii=False, indent=2)}\n\n"
+            payload_content += f"=== 1. 标准验收协议 (基于方案 {p_key}) ===\n{json.dumps(standard_validation_result, ensure_ascii=False, indent=2)}\n\n"
             payload_content += f"=== 2. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False, indent=2)}\n\n"
             payload_content += f"=== 3. 当前装配但验收未完美通过的钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False, indent=2)}\n\n"
             payload_content += f"=== 4. 验收结果明细表 ===\n" + "\n".join(chk_res) + "\n\n"
@@ -1620,18 +1723,22 @@ class WebTiquConsole(QMainWindow):
             if hist_str:
                 payload_content += f"=== 6. AI 历史避坑记录 (注意阅读豁免条款) ===\n{hist_str}\n\n"
 
-            sys_instruct = """你现在是自动化母系统的标准控件钥匙生成器。
+            sys_instruct = f"""你现在是自动化母系统的标准控件钥匙生成器。
 你之前提供的钥匙在本地严格验收中失败（或部分软指标未达标）。请仔细阅读用户发给你的【全案整合反馈】，并重新提炼。
+
+当前执行的运行方案为: {p_key}。该方案规定：
+- 绝对禁止命中以下黑名单节点：{json.dumps(profile.get("forbidden_selectors", []))}
+- 必须通过的硬指标为：{json.dumps(hard_checks)}
 
 【严格修复指令】：
 1. 深入穿透：如果目标是富文本(如ProseMirror)，必须寻找能接收输入的深层子节点(带有 contenteditable=true 或 role=textbox)，或者通过容器内部穿透定位。
 2. 拒绝伪装：绝不要返回被隐藏(display:none)的 fallback 节点！
 3. 警惕空状态陷阱：如果当前输入框为空，内部可能会出现类似 <p class="placeholder"> 的占位节点。不要被它迷惑，你应该定位包含它的那个具备 contenteditable 属性的真正输入容器！
-4. 【核心修正3：历史避坑豁免】：对于输入框(composer_input)，无法读取文本(text_readable失败)属于正常的空状态软失败！如果历史记录中的某个钥匙能完美通过 exists、visible 和 editable，说明它其实找对了真身，请大胆保留或沿用该钥匙的主干！绝对不要为了迎合 text_readable 去错误地定位内部的占位符！
+4. 【核心修正：软指标历史豁免】：如果历史记录中的某个钥匙完美通过了本方案规定的所有硬指标（仅在非硬指标上失败），说明它其实找对了真身，请大胆保留或沿用该钥匙的主干！绝对不要为了迎合非硬指标去错误地定位内部的占位符！
 
 【协议级输出规范】：
 必须直接返回一个 JSON 数组格式！每个对象严格包含以下字段，不要附带任何 markdown 代码块或多余解释：
-{
+{{
   "task_id": "原始标识",
   "source_name": "原始来源",
   "role_name": "角色名称(如 composer_input)",
@@ -1640,10 +1747,10 @@ class WebTiquConsole(QMainWindow):
   "fallback_selectors": ["备用1", "备用2"],
   "confidence": 0.95,
   "evidence": "命中理由与逻辑说明"
-}"""
+}}"""
 
             rdlg = QDialog(dlg)
-            rdlg.setWindowTitle("🤖 AI 重验 - 母系统控制台 (协议强校准版)")
+            rdlg.setWindowTitle("🤖 AI 重验 - 母系统控制台 (智能方案查表版)")
             rdlg.resize(950, 750)
             rlay = QVBoxLayout(rdlg)
             rlay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的全案整合强壮上下文：</b>"))
@@ -1699,7 +1806,6 @@ class WebTiquConsole(QMainWindow):
 
         def on_dialog_closed():
             self._active_test_callback = None
-            self._suppress_page_picker_dialog = False
             self.worker.cmd_queue.put(("EXECUTE_TEST_JS", "(() => { document.querySelectorAll('.webtiqu-highlight').forEach(e => { e.style.outline=''; e.style.backgroundColor=''; e.classList.remove('webtiqu-highlight'); }); return {success: true, details: {silent: true}}; })();"))
             
         dlg.finished.connect(on_dialog_closed)

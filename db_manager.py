@@ -69,6 +69,12 @@ class TaskDBManager:
             cursor.execute("ALTER TABLE api_history ADD COLUMN title TEXT DEFAULT 'AI提炼'")
         except sqlite3.OperationalError:
             pass
+
+        # Profile Key -> 自定义验收脚本（用于“验收室”动态加载/保存）
+        cursor.execute('''CREATE TABLE IF NOT EXISTS validation_scripts
+                          (profile_key TEXT PRIMARY KEY,
+                           script_text TEXT NOT NULL,
+                           updated_at TIMESTAMP DEFAULT (datetime('now','localtime')))''')
         conn.commit()
         conn.close()
 
@@ -171,3 +177,29 @@ class TaskDBManager:
         rows = [{"id": r[0], "time": r[1], "title": r[2] if r[2] else "AI请求", "result": r[3]} for r in cursor.fetchall()]
         conn.close()
         return rows
+
+    def save_validation_script(self, profile_key: str, script_text: str) -> bool:
+        try:
+            conn = sqlite3.connect(self.db_name)
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO validation_scripts (profile_key, script_text, updated_at) VALUES (?, ?, datetime('now','localtime'))",
+                (profile_key, script_text),
+            )
+            conn.commit()
+            conn.close()
+            return True
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+
+    def load_validation_script(self, profile_key: str) -> Optional[str]:
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute("SELECT script_text FROM validation_scripts WHERE profile_key = ? LIMIT 1", (profile_key,))
+        row = cursor.fetchone()
+        conn.close()
+        return row[0] if row and row[0] else None
