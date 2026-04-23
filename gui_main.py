@@ -1475,6 +1475,9 @@ class WebTiquConsole(QMainWindow):
             test_result_json = {"exists": False, "visible": False, "clickable": False, "editable": False, "text_readable": False}
             accepted = True
             
+            # 【核心修正2】：role_name 必须提取自 AI 数据，不再使用 t.name(节点中文名)
+            role_name_val = state.get("ai_data", {}).get("role_name", t.name)
+            
             for i in range(table_modes.rowCount()):
                 mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
                 mode_name = table_modes.item(i, 0).text()
@@ -1484,12 +1487,16 @@ class WebTiquConsole(QMainWindow):
                 is_passed = "✅" in status_text
                 if mode_en in test_result_json:
                     test_result_json[mode_en] = is_passed
+                
                 if not is_passed:
-                    accepted = False
+                    # 【核心修正1】：对输入框角色，text_readable 仅为软指标，不影响总体验收
+                    if role_name_val in ["composer_input", "输入框"] and mode_en == "text_readable":
+                        pass 
+                    else:
+                        accepted = False
             
-            # 【全新增加：生成标准验收协议 JSON】
             standard_validation_result = {
-                "role_name": t.name,
+                "role_name": role_name_val,
                 "test_result": test_result_json,
                 "accepted": accepted
             }
@@ -1534,32 +1541,48 @@ class WebTiquConsole(QMainWindow):
                 all_info += f"=== 7. AI 历史记录 ===\n{hist_str}\n\n"
             
             QApplication.clipboard().setText(all_info)
-            QMessageBox.information(dlg, "复制成功", "已将【标准验收协议 + 原始数据 + 当前钥匙 + 验收状态 + 实时日志 + 历史记录 + 当前JS脚本】全量打包至剪贴板！")
+            QMessageBox.information(dlg, "复制成功", "已将全量打包至剪贴板！")
 
         btn_copy_all.clicked.connect(do_copy_all)
 
         def do_ai_retry():
             chk_res = []
-            for i in range(table_modes.rowCount()):
-                if table_modes.item(i, 2).checkState() == Qt.CheckState.Checked:
-                    c_mode = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
-                    mode_name = table_modes.item(i, 0).text()
-                    feedback = table_modes.item(i, 1).text()
-                    
-                    snap_info = f" - [{mode_name}] 验收失败，本地执行结果: {feedback}\n"
-                    if c_mode in test_snapshots:
-                        snap_data = test_snapshots[c_mode]
-                        err_msg = snap_data.get('error', snap_data.get('msg', '无'))
-                        snap_info += f"   > 底层报错信息: {err_msg}\n"
-                        if snap_data.get("html_snapshot"):
-                            snap_info += f"   > 【捕获的错误节点 HTML 快照】:\n   {snap_data['html_snapshot']}\n"
-                    chk_res.append(snap_info)
+            test_result_json = {"exists": False, "visible": False, "clickable": False, "editable": False, "text_readable": False}
+            accepted = True
+            has_error_checked = False
             
-            if not chk_res:
+            role_name_val = state.get("ai_data", {}).get("role_name", t.name)
+            
+            for i in range(table_modes.rowCount()):
+                mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
+                mode_name = table_modes.item(i, 0).text()
+                status_text = table_modes.item(i, 1).text()
+                chk_res.append(f" - [{mode_name}] 状态: {status_text}")
+                
+                is_passed = "✅" in status_text
+                if mode_en in test_result_json:
+                    test_result_json[mode_en] = is_passed
+                
+                if not is_passed:
+                    if role_name_val in ["composer_input", "输入框"] and mode_en == "text_readable":
+                        pass
+                    else:
+                        accepted = False
+                
+                if table_modes.item(i, 2).checkState() == Qt.CheckState.Checked:
+                    has_error_checked = True
+            
+            if not has_error_checked:
                 ans = QMessageBox.question(dlg, "无错误项", "当前未勾选任何失败反馈项，是否继续强行重验？")
                 if ans != QMessageBox.StandardButton.Yes: return
-
-            hist_keys_text = ""
+            
+            standard_validation_result = {
+                "role_name": role_name_val,
+                "test_result": test_result_json,
+                "accepted": accepted
+            }
+            
+            hist_str = ""
             try:
                 all_hist = self.db.get_api_history()
                 history_list = []
@@ -1585,38 +1608,45 @@ class WebTiquConsole(QMainWindow):
                         if h not in seen:
                             seen.add(h)
                             unique_h.insert(0, h)
-                    hist_keys_text = "\n".join(unique_h[-3:])
+                    hist_str = "\n".join(unique_h)
             except: pass
-            
+
+            payload_content = f"【当前页面全案整合反馈】\n\n"
+            payload_content += f"=== 1. 标准验收协议 (Validation Protocol) ===\n{json.dumps(standard_validation_result, ensure_ascii=False, indent=2)}\n\n"
+            payload_content += f"=== 2. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False, indent=2)}\n\n"
+            payload_content += f"=== 3. 当前装配但验收未完美通过的钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False, indent=2)}\n\n"
+            payload_content += f"=== 4. 验收结果明细表 ===\n" + "\n".join(chk_res) + "\n\n"
+            payload_content += f"=== 5. 实时运行日志 (含报错与底层节点快照) ===\n{log_panel.toPlainText()}\n\n"
+            if hist_str:
+                payload_content += f"=== 6. AI 历史避坑记录 (注意阅读豁免条款) ===\n{hist_str}\n\n"
+
             sys_instruct = """你现在是自动化母系统的标准控件钥匙生成器。
-你之前提供的钥匙在本地验收中失败。请根据以下修钥匙协议（原始生肉和报错反馈）重新提炼。
-【严格钥匙协议】：必须返回一个 JSON 数组格式！每个对象必须严格包含以下字段：
+你之前提供的钥匙在本地严格验收中失败（或部分软指标未达标）。请仔细阅读用户发给你的【全案整合反馈】，并重新提炼。
+
+【严格修复指令】：
+1. 深入穿透：如果目标是富文本(如ProseMirror)，必须寻找能接收输入的深层子节点(带有 contenteditable=true 或 role=textbox)，或者通过容器内部穿透定位。
+2. 拒绝伪装：绝不要返回被隐藏(display:none)的 fallback 节点！
+3. 警惕空状态陷阱：如果当前输入框为空，内部可能会出现类似 <p class="placeholder"> 的占位节点。不要被它迷惑，你应该定位包含它的那个具备 contenteditable 属性的真正输入容器！
+4. 【核心修正3：历史避坑豁免】：对于输入框(composer_input)，无法读取文本(text_readable失败)属于正常的空状态软失败！如果历史记录中的某个钥匙能完美通过 exists、visible 和 editable，说明它其实找对了真身，请大胆保留或沿用该钥匙的主干！绝对不要为了迎合 text_readable 去错误地定位内部的占位符！
+
+【协议级输出规范】：
+必须直接返回一个 JSON 数组格式！每个对象严格包含以下字段，不要附带任何 markdown 代码块或多余解释：
 {
   "task_id": "原始标识",
   "source_name": "原始来源",
   "role_name": "角色名称(如 composer_input)",
   "selector_type": "css或xpath",
   "normalized_selector": "主钥匙",
-  "fallback_selectors": ["备用钥匙1", "备用钥匙2"],
+  "fallback_selectors": ["备用1", "备用2"],
   "confidence": 0.95,
-  "evidence": "命中理由与穿透逻辑说明"
-}
-请不要输出 markdown，直接返回纯 JSON 数组！"""
+  "evidence": "命中理由与逻辑说明"
+}"""
 
-            payload_content = f"=== [修钥匙协议] 1. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False)}\n\n"
-            if hist_keys_text:
-                payload_content += f"=== [修钥匙协议] 2. 历史避坑记录 (请避免重复错误) ===\n{hist_keys_text}\n\n"
-            else:
-                payload_content += f"=== [修钥匙协议] 2. 当前失效钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False)}\n\n"
-                
-            payload_content += f"=== [修钥匙协议] 3. 验收失败项与底层运行日志快照 ===\n" + "\n".join(chk_res) + "\n\n"
-            payload_content += f"⚠️ 警告：如果目标是一个富文本编辑器(如ProseMirror)，请直接寻找能接收输入的深层子节点(如contenteditable为true的标签)，绝不要返回不可编辑的外层包裹容器或display:none的节点！请结合上面的错误快照(如果有)，向内或向外重新寻找真实控件，输出符合协议的 JSON 数组！"
-            
             rdlg = QDialog(dlg)
-            rdlg.setWindowTitle("🤖 AI 重验 - 母系统控制台 (标准协议接入端)")
-            rdlg.resize(850, 650)
+            rdlg.setWindowTitle("🤖 AI 重验 - 母系统控制台 (协议强校准版)")
+            rdlg.resize(950, 750)
             rlay = QVBoxLayout(rdlg)
-            rlay.addWidget(QLabel("<b>👇 即将按【修钥匙协议】发送给 DeepSeek 的标准化上下文：</b>"))
+            rlay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的全案整合强壮上下文：</b>"))
             
             redit = QTextEdit()
             redit.setPlainText(f"【系统指令】\n{sys_instruct}\n\n【用户数据载荷】\n{payload_content}")
@@ -1626,20 +1656,20 @@ class WebTiquConsole(QMainWindow):
             rbtn_lay = QHBoxLayout()
             rbtn_cpy = QPushButton("📋 复制协议文案")
             rbtn_cpy.clicked.connect(lambda: QApplication.clipboard().setText(redit.toPlainText()))
-            rbtn_send = QPushButton("🚀 确认发送至 DeepSeek (遵循标准协议)")
+            rbtn_send = QPushButton("🚀 确认发送至 DeepSeek (遵循强壮母系统协议)")
             rbtn_send.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 10px;")
             
             def send_retry_api():
                 settings = self.db.load_api_settings()
                 if not settings.get("api_key"): return QMessageBox.warning(rdlg, "错误", "请先配置 API Key！")
-                self.update_status(f"🤖 正在呼叫 DeepSeek 获取标准钥匙 [{t.name}]...", "purple")
+                self.update_status(f"🤖 正在呼叫 DeepSeek 提炼强壮钥匙 [{t.name}]...", "purple")
                 rbtn_send.setEnabled(False)
-                rbtn_send.setText("⏳ 等待标准协议返回...")
+                rbtn_send.setText("⏳ 等待协议返回...")
                 
                 self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], sys_instruct, payload_content)
                 
                 def handle_retry_finish(s, m, c):
-                    self.on_verify_ai_final(s, m, c, t.id, f"标准重验 [{t.name}]", payload_content)
+                    self.on_verify_ai_final(s, m, c, t.id, f"全案重验 [{t.name}]", payload_content)
                     if s:
                         try:
                             clean_c = c.strip()
