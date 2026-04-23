@@ -1563,24 +1563,37 @@ class WebTiquConsole(QMainWindow):
                     hist_keys_text = "\n".join(unique_h[-3:])
             except: pass
             
-            sys_instruct = """你现在是控件钥匙生成器。
-你之前提供的钥匙在本地验收中失败。请根据以下原始生肉和报错反馈重新提炼。
-必须返回一个包含 task_id, source_name, role_name, selector_type, normalized_selector, evidence 的 JSON 数组格式！不要输出 markdown！"""
+            # 【核心实施：注入标准钥匙协议】
+            sys_instruct = """你现在是自动化母系统的标准控件钥匙生成器。
+你之前提供的钥匙在本地验收中失败。请根据以下修钥匙协议（原始生肉和报错反馈）重新提炼。
+【严格钥匙协议】：必须返回一个 JSON 数组格式！每个对象必须严格包含以下字段：
+{
+  "task_id": "原始标识",
+  "source_name": "原始来源",
+  "role_name": "角色名称(如 composer_input)",
+  "selector_type": "css或xpath",
+  "normalized_selector": "主钥匙",
+  "fallback_selectors": ["备用钥匙1", "备用钥匙2"],
+  "confidence": 0.95,
+  "evidence": "命中理由与穿透逻辑说明"
+}
+请不要输出 markdown，直接返回纯 JSON 数组！"""
 
-            payload_content = f"【原始数据】:\n{json.dumps(raw_info, ensure_ascii=False)}\n\n"
+            # 【核心实施：注入标准修钥匙请求协议】
+            payload_content = f"=== [修钥匙协议] 1. 原始生肉证据 ===\n{json.dumps(raw_info, ensure_ascii=False)}\n\n"
             if hist_keys_text:
-                payload_content += f"【你之前给过的错误钥匙记录 (请参考并避免重复错误)】:\n{hist_keys_text}\n\n"
+                payload_content += f"=== [修钥匙协议] 2. 历史避坑记录 (请避免重复错误) ===\n{hist_keys_text}\n\n"
             else:
-                payload_content += f"【你给的错误钥匙】:\n{json.dumps(state['ai_data'], ensure_ascii=False)}\n\n"
+                payload_content += f"=== [修钥匙协议] 2. 当前失效钥匙 ===\n{json.dumps(state['ai_data'], ensure_ascii=False)}\n\n"
                 
-            payload_content += f"【当前最新报错反馈与精准快照】\n" + "\n".join(chk_res) + "\n\n"
-            payload_content += f"请不要使用外层容器，需要直达最内层可操作节点！请结合上面的错误快照(如果有)，向内或向外重新寻找真实控件，输出新的 JSON 数组！"
+            payload_content += f"=== [修钥匙协议] 3. 验收失败项与底层运行日志快照 ===\n" + "\n".join(chk_res) + "\n\n"
+            payload_content += f"⚠️ 警告：如果目标是一个富文本编辑器(如ProseMirror)，请直接寻找能接收输入的深层子节点(如contenteditable为true的标签)，绝不要返回不可编辑的外层包裹容器或display:none的节点！请结合上面的错误快照(如果有)，向内或向外重新寻找真实控件，输出符合协议的 JSON 数组！"
             
             rdlg = QDialog(dlg)
-            rdlg.setWindowTitle("🤖 AI 重验 - 发射控制台")
+            rdlg.setWindowTitle("🤖 AI 重验 - 母系统控制台 (标准协议接入端)")
             rdlg.resize(850, 650)
             rlay = QVBoxLayout(rdlg)
-            rlay.addWidget(QLabel("<b>👇 即将发送给 DeepSeek 的精准记忆上下文，已剔除冗余日志：</b>"))
+            rlay.addWidget(QLabel("<b>👇 即将按【修钥匙协议】发送给 DeepSeek 的标准化上下文：</b>"))
             
             redit = QTextEdit()
             redit.setPlainText(f"【系统指令】\n{sys_instruct}\n\n【用户数据载荷】\n{payload_content}")
@@ -1588,22 +1601,22 @@ class WebTiquConsole(QMainWindow):
             rlay.addWidget(redit)
             
             rbtn_lay = QHBoxLayout()
-            rbtn_cpy = QPushButton("📋 复制完整文案")
+            rbtn_cpy = QPushButton("📋 复制协议文案")
             rbtn_cpy.clicked.connect(lambda: QApplication.clipboard().setText(redit.toPlainText()))
-            rbtn_send = QPushButton("🚀 确认发送给 DeepSeek")
+            rbtn_send = QPushButton("🚀 确认发送至 DeepSeek (遵循标准协议)")
             rbtn_send.setStyleSheet("background-color: #bbdefb; font-weight: bold; padding: 10px;")
             
             def send_retry_api():
                 settings = self.db.load_api_settings()
                 if not settings.get("api_key"): return QMessageBox.warning(rdlg, "错误", "请先配置 API Key！")
-                self.update_status(f"🤖 正在呼叫 DeepSeek 重新提炼 [{t.name}]...", "purple")
+                self.update_status(f"🤖 正在呼叫 DeepSeek 获取标准钥匙 [{t.name}]...", "purple")
                 rbtn_send.setEnabled(False)
-                rbtn_send.setText("⏳ 等待 AI 返回...")
+                rbtn_send.setText("⏳ 等待标准协议返回...")
                 
                 self.api_thread_verify = ApiWorker(settings['api_key'], settings['base_url'], settings['model_name'], sys_instruct, payload_content)
                 
                 def handle_retry_finish(s, m, c):
-                    self.on_verify_ai_final(s, m, c, t.id, f"AI 重验 [{t.name}]", payload_content)
+                    self.on_verify_ai_final(s, m, c, t.id, f"标准重验 [{t.name}]", payload_content)
                     if s:
                         try:
                             clean_c = c.strip()
@@ -1616,7 +1629,7 @@ class WebTiquConsole(QMainWindow):
                             res_data = json.loads(clean_c)
                             if isinstance(res_data, list) and len(res_data) > 0: res_data = res_data[0]
                             update_ui_with_new_key(res_data)
-                            QMessageBox.information(rdlg, "重验成功", "新钥匙已提取并实时加载！请直接在左侧点击验收进行二次确认。")
+                            QMessageBox.information(rdlg, "重验成功", "标准协议钥匙已提取并热装填完毕！请再次执行验收。")
                         except: pass
                     rdlg.accept()
 
