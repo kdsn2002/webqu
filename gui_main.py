@@ -2144,15 +2144,33 @@ class WebTiquConsole(QMainWindow):
         self.preview_dialog.exec()
 
     def crawl_up(self, task):
+        if not task.raw_path: return
         task.raw_path += "/.."
-        js = f"document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue.outerHTML"
+        # 核心修复：增加 try-catch 护盾和 null 判定，防止爬到顶层 <html> 之外导致 worker 线程崩溃
+        js = f"""(() => {{ 
+            try {{ 
+                let n = document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue; 
+                return n ? n.outerHTML : '❌ 漫游越界：已经爬到最顶层或找不到对应父节点！'; 
+            }} catch(e) {{ 
+                return '❌ XPath解析错误: ' + e.message; 
+            }} 
+        }})()"""
         self.worker.cmd_queue.put(("CRAWL_NODE", js))
         self._current_preview_task = task
 
     # 【新增功能】：向下钻一层（获取 firstElementChild）
     def crawl_down(self, task):
+        if not task.raw_path: return
         task.raw_path += "/*[1]"
-        js = f"document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue.outerHTML"
+        # 核心修复：增加 try-catch 护盾和 null 判定，防止钻到底层无子节点时导致 worker 线程崩溃
+        js = f"""(() => {{ 
+            try {{ 
+                let n = document.evaluate('{task.raw_path}', document, null, 9, null).singleNodeValue; 
+                return n ? n.outerHTML : '❌ 漫游越界：当前节点内部已经没有更深层的子标签了！'; 
+            }} catch(e) {{ 
+                return '❌ XPath解析错误: ' + e.message; 
+            }} 
+        }})()"""
         self.worker.cmd_queue.put(("CRAWL_NODE", js))
         self._current_preview_task = task
 
