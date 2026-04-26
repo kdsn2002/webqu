@@ -220,14 +220,16 @@ class PlaywrightWorker(QThread):
                                 # 恢复最暴力直观的原生样式注入，杜绝穿透问题
                                 js_code = f"""
                                 window.__webtiqu_picking = {is_active};
+                                if (window.__webtiqu_penetrate === undefined) window.__webtiqu_penetrate = false;
+                                
                                 if (!window.__webtiqu_injected) {{
                                     window.__webtiqu_injected = true;
                                     
                                     document.addEventListener('mouseover', (e) => {{
                                         if(window.__webtiqu_picking && e.target && e.target.style) {{
                                             e.target.setAttribute('data-old-outline', e.target.style.outline || '');
-                                            e.target.style.outline = '2px solid red';
-                                            e.target.style.backgroundColor = 'rgba(255, 0, 0, 0.1)';
+                                            e.target.style.outline = window.__webtiqu_penetrate ? '3px dashed purple' : '2px solid red';
+                                            e.target.style.backgroundColor = window.__webtiqu_penetrate ? 'rgba(128, 0, 128, 0.1)' : 'rgba(255, 0, 0, 0.1)';
                                             e.target.style.cursor = 'crosshair';
                                         }}
                                     }}, true);
@@ -253,27 +255,46 @@ class PlaywrightWorker(QThread):
                                         }}
                                         
                                         try {{
-                                            let el = e.target;
-                                            let html = el.outerHTML || "";
-                                            if(html.length > 3000) html = html.substring(0, 3000) + "...(截断)";
+                                            let htmlToSend = "";
+                                            let path = "";
                                             
-                                            let path = el.tagName.toLowerCase();
-                                            if (el.id) {{
-                                                path = '//*[@id="' + el.id + '"]';
-                                            }} else {{
-                                                let parts = [];
-                                                let curr = el;
-                                                while (curr && curr.nodeType === 1) {{
-                                                    let sibling = curr, count = 1;
-                                                    while (sibling = sibling.previousElementSibling) {{ 
-                                                        if (sibling.nodeType === 1 && sibling.nodeName === curr.nodeName) count++; 
-                                                    }}
-                                                    parts.unshift(curr.nodeName.toLowerCase() + '[' + count + ']'); 
-                                                    curr = curr.parentNode;
+                                            if (window.__webtiqu_penetrate) {{
+                                                // 【深度穿透模式】：抓取 Z 轴多层
+                                                let elements = document.elementsFromPoint(e.clientX, e.clientY);
+                                                let contextHtml = [];
+                                                for(let i=0; i<Math.min(elements.length, 4); i++) {{
+                                                    let el = elements[i];
+                                                    if (el.tagName === 'HTML' || el.tagName === 'BODY') continue;
+                                                    let elHtml = el.outerHTML || "";
+                                                    if (elHtml.length > 1500) elHtml = elHtml.substring(0, 1500) + "...(截断)";
+                                                    contextHtml.push(`【Z轴垂直层级 ${{i+1}} | 标签: ${{el.tagName}}】:\\n${{elHtml}}`);
                                                 }}
-                                                if(parts.length > 0) path = '/' + parts.join('/');
+                                                htmlToSend = "【⚡ 深度穿透模式抓取上下文 (从顶层到底层)】\\n\\n" + contextHtml.join("\\n\\n");
+                                                path = "z_axis_penetration";
+                                            }} else {{
+                                                // 【常规模式】：仅抓取 e.target
+                                                let el = e.target;
+                                                htmlToSend = el.outerHTML || "";
+                                                if(htmlToSend.length > 3000) htmlToSend = htmlToSend.substring(0, 3000) + "...(截断)";
+                                                
+                                                path = el.tagName.toLowerCase();
+                                                if (el.id) {{
+                                                    path = '//*[@id="' + el.id + '"]';
+                                                }} else {{
+                                                    let parts = [];
+                                                    let curr = el;
+                                                    while (curr && curr.nodeType === 1) {{
+                                                        let sibling = curr, count = 1;
+                                                        while (sibling = sibling.previousElementSibling) {{ 
+                                                            if (sibling.nodeType === 1 && sibling.nodeName === curr.nodeName) count++; 
+                                                        }}
+                                                        parts.unshift(curr.nodeName.toLowerCase() + '[' + count + ']'); 
+                                                        curr = curr.parentNode;
+                                                    }}
+                                                    if(parts.length > 0) path = '/' + parts.join('/');
+                                                }}
                                             }}
-                                            console.log("WEBTiqu_DATA|" + path + "|" + html);
+                                            console.log("WEBTiqu_DATA|" + path + "|" + htmlToSend);
                                         }} catch(err) {{
                                             console.log("WEBTiqu_DATA|ERROR|" + err.message);
                                         }}
@@ -290,6 +311,13 @@ class PlaywrightWorker(QThread):
                                 for ctx in browser.contexts:
                                     for pg in ctx.pages:
                                         try: pg.evaluate(js_freeze)
+                                        except: pass
+                                        
+                            elif act == "SET_PENETRATE":
+                                is_pen = "true" if cmd[1] else "false"
+                                for ctx in browser.contexts:
+                                    for pg in ctx.pages:
+                                        try: pg.evaluate(f"window.__webtiqu_penetrate = {is_pen};")
                                         except: pass
                                         
                             elif act in ["CRAWL_UP", "CRAWL_NODE"]:
@@ -441,8 +469,11 @@ class WebTiquConsole(QMainWindow):
 
         pick_lay = QHBoxLayout()
         self.btn_pick = QPushButton("⚪ 拾取开关：关"); self.btn_pick.setCheckable(True); self.btn_pick.toggled.connect(self.toggle_picker)
+        self.chk_penetrate = QCheckBox("🪟 深度穿透模式")
+        self.chk_penetrate.setToolTip("开启后，将抓取鼠标垂直方向的多层结构，破除遮罩拦截")
+        self.chk_penetrate.stateChanged.connect(lambda: self.worker.cmd_queue.put(("SET_PENETRATE", self.chk_penetrate.isChecked())) if hasattr(self, 'worker') else None)
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
-        pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
+        pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.chk_penetrate); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
         status_bar_lay = QHBoxLayout()
         
