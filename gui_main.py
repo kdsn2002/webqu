@@ -217,7 +217,6 @@ class PlaywrightWorker(QThread):
                             
                             elif act == "TOGGLE_PICK":
                                 is_active = "true" if cmd[1] else "false"
-                                # 恢复最暴力直观的原生样式注入，杜绝穿透问题
                                 js_code = f"""
                                 window.__webtiqu_picking = {is_active};
                                 if (window.__webtiqu_penetrate === undefined) window.__webtiqu_penetrate = false;
@@ -225,20 +224,24 @@ class PlaywrightWorker(QThread):
                                 if (!window.__webtiqu_injected) {{
                                     window.__webtiqu_injected = true;
                                     
+                                    // 核心修复1：注入轻量级 CSS 类，不触碰节点的 inline style，避免引爆 React 状态机
+                                    let styleTag = document.createElement('style');
+                                    styleTag.innerHTML = `
+                                        .webtiqu-hover-target {{ outline: 2px solid red !important; cursor: crosshair !important; box-shadow: inset 0 0 0 9999px rgba(255,0,0,0.1) !important; }}
+                                        .webtiqu-hover-penetrate {{ outline: 3px dashed purple !important; cursor: crosshair !important; box-shadow: inset 0 0 0 9999px rgba(128,0,128,0.1) !important; }}
+                                    `;
+                                    document.head.appendChild(styleTag);
+                                    
                                     document.addEventListener('mouseover', (e) => {{
-                                        if(window.__webtiqu_picking && e.target && e.target.style) {{
-                                            e.target.setAttribute('data-old-outline', e.target.style.outline || '');
-                                            e.target.style.outline = window.__webtiqu_penetrate ? '3px dashed purple' : '2px solid red';
-                                            e.target.style.backgroundColor = window.__webtiqu_penetrate ? 'rgba(128, 0, 128, 0.1)' : 'rgba(255, 0, 0, 0.1)';
-                                            e.target.style.cursor = 'crosshair';
+                                        if(window.__webtiqu_picking && e.target && e.target.classList) {{
+                                            if (window.__webtiqu_penetrate) e.target.classList.add('webtiqu-hover-penetrate');
+                                            else e.target.classList.add('webtiqu-hover-target');
                                         }}
                                     }}, true);
 
                                     document.addEventListener('mouseout', (e) => {{
-                                        if(window.__webtiqu_picking && e.target && e.target.style) {{
-                                            e.target.style.outline = e.target.getAttribute('data-old-outline') || '';
-                                            e.target.style.backgroundColor = '';
-                                            e.target.style.cursor = '';
+                                        if(window.__webtiqu_picking && e.target && e.target.classList) {{
+                                            e.target.classList.remove('webtiqu-hover-target', 'webtiqu-hover-penetrate');
                                         }}
                                     }}, true);
 
@@ -248,41 +251,58 @@ class PlaywrightWorker(QThread):
                                         e.stopPropagation();
                                         e.stopImmediatePropagation();
                                         
-                                        if(e.target && e.target.style) {{
-                                            e.target.style.outline = e.target.getAttribute('data-old-outline') || '';
-                                            e.target.style.backgroundColor = '';
-                                            e.target.style.cursor = '';
+                                        if(e.target && e.target.classList) {{
+                                            e.target.classList.remove('webtiqu-hover-target', 'webtiqu-hover-penetrate');
                                         }}
                                         
                                         try {{
                                             let htmlToSend = "";
                                             let path = "";
                                             
+                                            // 核心修复2：辅助函数 - 找寻最具代表性的容器 (完美复刻 F12 体验)
+                                            function findBestContainer(startEl) {{
+                                                let curr = startEl;
+                                                let maxDepth = 5; // 最多往外摸5层
+                                                let depth = 0;
+                                                while(curr && curr !== document.body && curr !== document.documentElement && depth < maxDepth) {{
+                                                    // 如果摸到的这层带有关键业务属性，说明找到了大壳子
+                                                    if (curr.hasAttribute('data-testid') || curr.hasAttribute('role') || (curr.hasAttribute('aria-label') && curr.getAttribute('aria-label').length > 4)) {{
+                                                        return curr; 
+                                                    }}
+                                                    curr = curr.parentElement;
+                                                    depth++;
+                                                }}
+                                                return startEl; // 如果外层都没特征，就退回最初点中的元素
+                                            }}
+
                                             if (window.__webtiqu_penetrate) {{
-                                                // 【深度穿透模式】：抓取 Z 轴多层
+                                                // 【深度穿透模式】
                                                 let elements = document.elementsFromPoint(e.clientX, e.clientY);
                                                 let contextHtml = [];
                                                 for(let i=0; i<Math.min(elements.length, 4); i++) {{
                                                     let el = elements[i];
                                                     if (el.tagName === 'HTML' || el.tagName === 'BODY') continue;
                                                     let elHtml = el.outerHTML || "";
-                                                    if (elHtml.length > 1500) elHtml = elHtml.substring(0, 1500) + "...(截断)";
+                                                    if (elHtml.length > 2000) elHtml = elHtml.substring(0, 2000) + "...(截断)";
                                                     contextHtml.push(`【Z轴垂直层级 ${{i+1}} | 标签: ${{el.tagName}}】:\\n${{elHtml}}`);
                                                 }}
                                                 htmlToSend = "【⚡ 深度穿透模式抓取上下文 (从顶层到底层)】\\n\\n" + contextHtml.join("\\n\\n");
                                                 path = "z_axis_penetration";
                                             }} else {{
-                                                // 【常规模式】：仅抓取 e.target
+                                                // 【智能扩充模式】 (常规模式升级版)
                                                 let el = e.target;
-                                                htmlToSend = el.outerHTML || "";
-                                                if(htmlToSend.length > 3000) htmlToSend = htmlToSend.substring(0, 3000) + "...(截断)";
+                                                let bestEl = findBestContainer(el); // 自动气泡扩充寻找 F12 同款大壳子
                                                 
-                                                path = el.tagName.toLowerCase();
-                                                if (el.id) {{
-                                                    path = '//*[@id="' + el.id + '"]';
+                                                htmlToSend = bestEl.outerHTML || "";
+                                                if(htmlToSend.length > 4000) htmlToSend = htmlToSend.substring(0, 4000) + "...(截断)";
+                                                
+                                                // 生成路径时，优先使用代表性大壳子容器的特征
+                                                path = bestEl.tagName.toLowerCase();
+                                                if (bestEl.id) {{
+                                                    path = '//*[@id="' + bestEl.id + '"]';
                                                 }} else {{
                                                     let parts = [];
-                                                    let curr = el;
+                                                    let curr = bestEl;
                                                     while (curr && curr.nodeType === 1) {{
                                                         let sibling = curr, count = 1;
                                                         while (sibling = sibling.previousElementSibling) {{ 
