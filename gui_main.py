@@ -454,12 +454,12 @@ class WebTiquConsole(QMainWindow):
         self.status_btn.setStyleSheet(f"color: {color}; font-weight: bold; border: none; text-align: left; padding: 0px;")
 
     def update_page_info(self, info_str):
-        self.page_info_btn.setText(f"🔗 页面: {info_str}")
-        self.page_info_btn.setStyleSheet("color: #1565c0; font-weight: bold; border: none; text-align: left; padding: 0px;")
+        # page_info_btn 已移除，改为在状态栏展示绑定信息
+        self.update_status(f"🔗 已绑定: {info_str}", "#1565c0")
 
     def copy_page_info(self):
-        text = self.page_info_btn.text().replace("🔗 页面: ", "")
-        if text and text != "未连接":
+        text = self.status_btn.text().replace("🔗 已绑定: ", "")
+        if text and text != "流水线准备就绪...":
             QApplication.clipboard().setText(text)
             self.update_status("✅ 页面信息已复制到剪贴板", "green")
 
@@ -512,15 +512,13 @@ class WebTiquConsole(QMainWindow):
         self.tab_result = QWidget(); self.init_result_tab(); self.tabs.addTab(self.tab_result, "🏆 采集结果 (资产库)")
         self.tab_batch = QWidget(); self.init_collect_tab(self.tab_batch, "pending_batch"); self.tabs.addTab(self.tab_batch, "📦 批量采集")
 
-        self.tabs.currentChanged.connect(lambda idx: self.refresh_lists())
+        # 核心修改：Tab 切换时，如果是采集或验收页，强制触发带进度条的自动刷新
+        self.tabs.currentChanged.connect(self.handle_tab_change)
 
         pick_lay = QHBoxLayout()
         self.btn_pick = QPushButton("⚪ 拾取开关：关"); self.btn_pick.setCheckable(True); self.btn_pick.toggled.connect(self.toggle_picker)
-        self.chk_penetrate = QCheckBox("🪟 深度穿透模式")
-        self.chk_penetrate.setToolTip("开启后，将抓取鼠标垂直方向的多层结构，破除遮罩拦截")
-        self.chk_penetrate.stateChanged.connect(lambda: self.worker.cmd_queue.put(("SET_PENETRATE", self.chk_penetrate.isChecked())) if hasattr(self, 'worker') else None)
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
-        pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.chk_penetrate); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
+        pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
         
         status_bar_lay = QHBoxLayout()
         
@@ -531,32 +529,28 @@ class WebTiquConsole(QMainWindow):
         self.status_btn.setToolTip("点击查看后台日志")
         self.status_btn.clicked.connect(self.show_error_log)
         
-        self.btn_bind_page = QPushButton("📑 切换绑定页面")
-        self.btn_bind_page.setStyleSheet("background-color: #e3f2fd; font-weight: bold;")
-        self.btn_bind_page.clicked.connect(self.request_page_list)
+        # 彻底干掉那个丑陋可笑的 page_info_btn
+        self.btn_refresh_pages = QPushButton("🔄 扫描浏览器网页")
+        self.btn_refresh_pages.clicked.connect(self.request_page_list)
         
         self.combo_pages = QComboBox()
         self.combo_pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.combo_pages.setMinimumWidth(200)
-        self.combo_pages.addItem("— 页面列表未刷新 —")
-        self.combo_pages.activated.connect(
-            lambda _idx: self.worker.cmd_queue.put(("BIND_PAGE", self.combo_pages.currentData()))
+        self.combo_pages.setMinimumWidth(250)
+        self.combo_pages.addItem("— 网页列表空，请点击扫描 —")
+        
+        self.btn_bind_action = QPushButton("🔗 强制绑定并置前")
+        self.btn_bind_action.setStyleSheet("background-color: #bbdefb; font-weight: bold;")
+        self.btn_bind_action.clicked.connect(
+            lambda: self.worker.cmd_queue.put(("BIND_PAGE", self.combo_pages.currentData()))
             if hasattr(self, "worker") and self.worker and self.worker.isRunning() and self.combo_pages.currentData() is not None
             else None
         )
         
-        self.page_info_btn = QPushButton("🔗 页面: 未连接")
-        self.page_info_btn.setStyleSheet("color: gray; font-weight: bold; border: none; text-align: left; padding: 0px;")
-        self.page_info_btn.setFlat(True)
-        self.page_info_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.page_info_btn.setToolTip("点击即可复制页面标题和网址")
-        self.page_info_btn.clicked.connect(self.copy_page_info)
-        
         status_bar_lay.addWidget(self.status_btn)
         status_bar_lay.addStretch()
-        status_bar_lay.addWidget(self.btn_bind_page)
+        status_bar_lay.addWidget(self.btn_refresh_pages)
         status_bar_lay.addWidget(self.combo_pages, stretch=1)
-        status_bar_lay.addWidget(self.page_info_btn)
+        status_bar_lay.addWidget(self.btn_bind_action)
         main_layout.addLayout(status_bar_lay)
 
     def init_collect_tab(self, parent, status_filter):
@@ -606,17 +600,25 @@ class WebTiquConsole(QMainWindow):
         ai_lay.addWidget(btn_ai)
         lay.addLayout(ai_lay)
         
-        self.table_verify = QTableWidget(0, 6)
-        self.table_verify.setHorizontalHeaderLabels(["☑", "态", "节点信息", "改", "🧪 2. 透明测试", "↩️ 打回采集"])
+        self.table_verify = QTableWidget(0, 7)
+        self.table_verify.setHorizontalHeaderLabels(["☑", "态", "节点信息", "改", "🧪 2. 透明验收", "↩️ 打回采集", "❌ 丢弃废案"])
         self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_verify.setColumnWidth(0, 30)
         self.table_verify.setColumnWidth(1, 30)
-        self.table_verify.setColumnWidth(2, 450)
+        self.table_verify.setColumnWidth(2, 350)
         self.table_verify.setColumnWidth(3, 40)
         self.table_verify.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_verify.verticalHeader().setVisible(False)
         self.table_verify.itemChanged.connect(lambda item: self.on_table_item_changed(item, self.table_verify))
         lay.addWidget(self.table_verify)
+
+    def handle_tab_change(self, idx):
+        self.refresh_lists()
+        # 只要进入“单个采集”(0) 或“控件验收”(1)，就强制召唤扫描进度条，确保页面绑定不瞎
+        if idx in [0, 1]:
+            # 只有在浏览器连接活跃的情况下才扫描
+            if hasattr(self, 'worker') and self.worker and self.worker.isRunning():
+                self.request_page_list()
 
     def init_result_tab(self):
         lay = QVBoxLayout(self.tab_result)
@@ -747,12 +749,20 @@ class WebTiquConsole(QMainWindow):
         self.table_verify.setItem(r, 2, QTableWidgetItem(info))
         self.table_verify.item(r, 2).setData(Qt.ItemDataRole.UserRole, t.id)
         
-        # 补全在验收界面的编辑按钮，随时修正给 AI 的载荷属性
         btn_edit = QPushButton("改"); btn_edit.clicked.connect(lambda chk, tid=t.id: self.edit_task_by_id(tid)); self.table_verify.setCellWidget(r, 3, btn_edit)
-        
         btn_t = QPushButton("🧪"); btn_t.clicked.connect(lambda chk, tid=t.id: self.test_captured_node(tid)); self.table_verify.setCellWidget(r, 4, btn_t)
         
-        btn_back = QPushButton("↩️ 打回采集"); btn_back.clicked.connect(lambda chk, tid=t.id: self.update_single_status(tid, "pending")); self.table_verify.setCellWidget(r, 5, btn_back)
+        def do_reject():
+            self.update_single_status(t.id, "pending")
+            self.tabs.setCurrentIndex(0) # 打回后直接跳回单个采集
+            
+        def do_drop():
+            ans = QMessageBox.question(self, "丢弃废案", f"确定要永久删除控件 [{t.name}] 吗？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if ans == QMessageBox.StandardButton.Yes:
+                self.delete_task_by_id(t.id)
+
+        btn_back = QPushButton("↩️ 打回"); btn_back.clicked.connect(lambda chk: do_reject()); self.table_verify.setCellWidget(r, 5, btn_back)
+        btn_drop = QPushButton("❌ 丢弃"); btn_drop.setStyleSheet("color: red;"); btn_drop.clicked.connect(lambda chk: do_drop()); self.table_verify.setCellWidget(r, 6, btn_drop)
 
     def on_table_item_changed(self, item, table):
         if item.column() == 0:
