@@ -1297,14 +1297,20 @@ class WebTiquConsole(QMainWindow):
         result.msg = passed ? "读取到文本(已清洗script):\\n" + txt.substring(0, 200) : "节点内无任何有效文本";
     }}
 
+    // 核心修复：绝对无创的幽灵遮罩高亮，绝不修改目标元素的内联 style，防止 React 崩溃销毁节点
     highlight_els.forEach(e => {{
-        e.classList.add('webtiqu-highlight');
-        e.style.outline = passed ? '5px solid green' : '5px solid orange';
-        e.style.backgroundColor = passed ? 'rgba(0, 255, 0, 0.2)' : 'rgba(255, 165, 0, 0.2)';
+        let rect = e.getBoundingClientRect();
+        let overlay = document.createElement('div');
+        let borderColor = passed ? '#00e676' : '#ff9800';
+        let bgColor = passed ? 'rgba(0, 230, 118, 0.2)' : 'rgba(255, 152, 0, 0.2)';
+        
+        overlay.style.cssText = `position: fixed; top: ${{rect.top}}px; left: ${{rect.left}}px; width: ${{rect.width}}px; height: ${{rect.height}}px; pointer-events: none; z-index: 2147483647; transition: opacity 0.5s ease; border: 4px solid ${{borderColor}}; background-color: ${{bgColor}}; border-radius: 6px;`;
+        
+        document.documentElement.appendChild(overlay);
+        
         setTimeout(() => {{
-            e.style.transition = 'all 0.5s ease';
-            e.style.outline = 'transparent';
-            e.style.backgroundColor = 'transparent';
+            overlay.style.opacity = '0';
+            setTimeout(() => overlay.remove(), 500);
         }}, 3000);
     }});
     try {{ highlight_els[0].scrollIntoView({{behavior: "smooth", block: "center"}}); }} catch(e){{}}
