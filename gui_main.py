@@ -224,7 +224,7 @@ class PlaywrightWorker(QThread):
                                 if (!window.__webtiqu_injected) {{
                                     window.__webtiqu_injected = true;
                                     
-                                    // 核心修复1：创建绝对无创的独立高亮框，脱离业务 DOM 树
+                                    // 独立的高亮 SVG 遮罩层，绝对不修改原 DOM 样式
                                     let hlBox = document.createElement('div');
                                     hlBox.id = 'webtiqu-ghost-highlighter';
                                     hlBox.style.cssText = 'position:fixed; pointer-events:none; z-index:2147483647; transition:all 0.1s ease; display:none; background:rgba(255,0,0,0.1); border:2px solid red;';
@@ -242,27 +242,13 @@ class PlaywrightWorker(QThread):
                                         hlBox.style.background = window.__webtiqu_penetrate ? 'rgba(128,0,128,0.1)' : 'rgba(255,0,0,0.1)';
                                     }}
 
-                                    // 核心修复2：封杀所有可能触发 React 弹窗的交互事件
-                                    const blockEvents = ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup'];
-                                    blockEvents.forEach(evtName => {{
-                                        document.addEventListener(evtName, (e) => {{
-                                            if(window.__webtiqu_picking) {{
-                                                e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
-                                            }}
-                                        }}, true);
-                                    }});
-                                    
-                                    // 核心修复3：利用坐标点获取真实节点，无视全屏遮罩
                                     function getRealElementFromPoint(x, y) {{
                                         let els = document.elementsFromPoint(x, y);
                                         for(let el of els) {{
-                                            // 跳过自己的高亮框、跳过 HTML/BODY
                                             if(el.id === 'webtiqu-ghost-highlighter' || el.tagName === 'HTML' || el.tagName === 'BODY') continue;
-                                            
-                                            // 跳过那些宽高铺满全屏的隐形拦截层 (宽高度极大的)
                                             let rect = el.getBoundingClientRect();
                                             let isFullScreen = (rect.width > window.innerWidth * 0.8 && rect.height > window.innerHeight * 0.8);
-                                            if(!isFullScreen) return el; // 找到第一个非全屏遮罩的业务节点
+                                            if(!isFullScreen) return el; 
                                         }}
                                         return document.body;
                                     }}
@@ -274,77 +260,90 @@ class PlaywrightWorker(QThread):
                                         }}
                                     }}, true);
 
-                                    document.addEventListener('click', (e) => {{
-                                        if(!window.__webtiqu_picking) return;
-                                        
-                                        hlBox.style.display = 'none'; // 隐藏高亮框
-                                        
-                                        try {{
-                                            let htmlToSend = "";
-                                            let path = "";
-                                            
-                                            // 使用坐标穿透抓取，拿到真实的业务节点
-                                            let realTarget = getRealElementFromPoint(e.clientX, e.clientY);
-                                            
-                                            function findBestContainer(startEl) {{
-                                                let curr = startEl;
-                                                let maxDepth = 6; 
-                                                let depth = 0;
-                                                while(curr && curr !== document.body && curr !== document.documentElement && depth < maxDepth) {{
-                                                    if (curr.hasAttribute('data-testid') || curr.hasAttribute('role') || (curr.hasAttribute('aria-label') && curr.getAttribute('aria-label').length > 2)) {{
-                                                        return curr; 
-                                                    }}
-                                                    curr = curr.parentElement;
-                                                    depth++;
-                                                }}
-                                                return startEl; 
-                                            }}
-
-                                            if (window.__webtiqu_penetrate) {{
-                                                // 【深度穿透模式】
-                                                let elements = document.elementsFromPoint(e.clientX, e.clientY);
-                                                let contextHtml = [];
-                                                for(let el of elements) {{
-                                                    if (el.id === 'webtiqu-ghost-highlighter' || el.tagName === 'HTML' || el.tagName === 'BODY') continue;
-                                                    let elHtml = el.outerHTML || "";
-                                                    if (elHtml.length > 2000) elHtml = elHtml.substring(0, 2000) + "...(截断)";
-                                                    contextHtml.push(`【标签: ${{el.tagName}} | ID: ${{el.id || '无'}} | Class: ${{el.className || '无'}}】:\\n${{elHtml}}`);
-                                                    if(contextHtml.length >= 4) break; // 最多取4层
-                                                }}
-                                                htmlToSend = "【⚡ 深度穿透模式抓取上下文】\\n\\n" + contextHtml.join("\\n\\n");
-                                                path = "z_axis_penetration";
-                                            }} else {{
-                                                // 【普通智能模式】
-                                                let bestEl = findBestContainer(realTarget); 
+                                    // 【核心修复：将拦截封杀与数据抓取合二为一】
+                                    const blockEvents = ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup'];
+                                    blockEvents.forEach(evtName => {{
+                                        document.addEventListener(evtName, (e) => {{
+                                            if(window.__webtiqu_picking) {{
+                                                // 无论什么事件，先掐死，防止 React 响应
+                                                e.preventDefault(); 
+                                                e.stopPropagation(); 
+                                                e.stopImmediatePropagation();
                                                 
-                                                htmlToSend = bestEl.outerHTML || "";
-                                                if(htmlToSend.length > 4000) htmlToSend = htmlToSend.substring(0, 4000) + "...(截断)";
-                                                
-                                                path = bestEl.tagName.toLowerCase();
-                                                if (bestEl.id) {{
-                                                    path = '//*[@id="' + bestEl.id + '"]';
-                                                }} else {{
-                                                    let parts = [];
-                                                    let curr = bestEl;
-                                                    while (curr && curr.nodeType === 1) {{
-                                                        let sibling = curr, count = 1;
-                                                        while (sibling = sibling.previousElementSibling) {{ 
-                                                            if (sibling.nodeType === 1 && sibling.nodeName === curr.nodeName) count++; 
+                                                // 只在 mousedown 瞬间进行一次抓取
+                                                if (evtName === 'mousedown') {{
+                                                    hlBox.style.display = 'none'; // 隐藏高亮框
+                                                    
+                                                    try {{
+                                                        let htmlToSend = "";
+                                                        let path = "";
+                                                        let realTarget = getRealElementFromPoint(e.clientX, e.clientY);
+                                                        
+                                                        function findBestContainer(startEl) {{
+                                                            let curr = startEl;
+                                                            let maxDepth = 6; 
+                                                            let depth = 0;
+                                                            while(curr && curr !== document.body && curr !== document.documentElement && depth < maxDepth) {{
+                                                                if (curr.hasAttribute('data-testid') || curr.hasAttribute('role') || (curr.hasAttribute('aria-label') && curr.getAttribute('aria-label').length > 2)) {{
+                                                                    return curr; 
+                                                                }}
+                                                                curr = curr.parentElement;
+                                                                depth++;
+                                                            }}
+                                                            return startEl; 
                                                         }}
-                                                        parts.unshift(curr.nodeName.toLowerCase() + '[' + count + ']'); 
-                                                        curr = curr.parentNode;
+
+                                                        if (window.__webtiqu_penetrate) {{
+                                                            let elements = document.elementsFromPoint(e.clientX, e.clientY);
+                                                            let contextHtml = [];
+                                                            for(let el of elements) {{
+                                                                if (el.id === 'webtiqu-ghost-highlighter' || el.tagName === 'HTML' || el.tagName === 'BODY') continue;
+                                                                let elHtml = el.outerHTML || "";
+                                                                if (elHtml.length > 2000) elHtml = elHtml.substring(0, 2000) + "...(截断)";
+                                                                contextHtml.push(`【标签: ${{el.tagName}} | ID: ${{el.id || '无'}} | Class: ${{el.className || '无'}}】:\\n${{elHtml}}`);
+                                                                if(contextHtml.length >= 4) break; 
+                                                            }}
+                                                            htmlToSend = "【⚡ 深度穿透模式抓取上下文】\\n\\n" + contextHtml.join("\\n\\n");
+                                                            path = "z_axis_penetration";
+                                                        }} else {{
+                                                            let bestEl = findBestContainer(realTarget); 
+                                                            htmlToSend = bestEl.outerHTML || "";
+                                                            if(htmlToSend.length > 4000) htmlToSend = htmlToSend.substring(0, 4000) + "...(截断)";
+                                                            
+                                                            path = bestEl.tagName.toLowerCase();
+                                                            if (bestEl.id) {{
+                                                                path = '//*[@id="' + bestEl.id + '"]';
+                                                            }} else {{
+                                                                let parts = [];
+                                                                let curr = bestEl;
+                                                                while (curr && curr.nodeType === 1) {{
+                                                                    let sibling = curr, count = 1;
+                                                                    while (sibling = sibling.previousElementSibling) {{ 
+                                                                        if (sibling.nodeType === 1 && sibling.nodeName === curr.nodeName) count++; 
+                                                                    }}
+                                                                    parts.unshift(curr.nodeName.toLowerCase() + '[' + count + ']'); 
+                                                                    curr = curr.parentNode;
+                                                                }}
+                                                                if(parts.length > 0) path = '/' + parts.join('/');
+                                                            }}
+                                                        }}
+                                                        
+                                                        // 发送数据给 Python 后台
+                                                        console.log("WEBTiqu_DATA|" + path + "|" + htmlToSend);
+                                                        
+                                                        // 本地立即强制关闭拾取状态，完美完成一次击杀
+                                                        window.__webtiqu_picking = false;
+                                                    }} catch(err) {{
+                                                        console.log("WEBTiqu_DATA|ERROR|" + err.message);
+                                                        window.__webtiqu_picking = false;
                                                     }}
-                                                    if(parts.length > 0) path = '/' + parts.join('/');
                                                 }}
                                             }}
-                                            console.log("WEBTiqu_DATA|" + path + "|" + htmlToSend);
-                                        }} catch(err) {{
-                                            console.log("WEBTiqu_DATA|ERROR|" + err.message);
-                                        }}
-                                    }}, true);
+                                        }}, true);
+                                    }});
                                 }} else {{
                                     let hlBox = document.getElementById('webtiqu-ghost-highlighter');
-                                    if(hlBox) hlBox.style.display = 'none';
+                                    if(hlBox) hlBox.style.display = window.__webtiqu_picking ? 'block' : 'none';
                                 }}
                                 """
                                 for ctx in browser.contexts:
