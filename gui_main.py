@@ -220,6 +220,7 @@ class PlaywrightWorker(QThread):
                                 js_code = f"""
                                 window.__webtiqu_picking = {is_active};
                                 if (window.__webtiqu_penetrate === undefined) window.__webtiqu_penetrate = false;
+                                window.__webtiqu_block_until = window.__webtiqu_block_until || 0;
                                 
                                 if (!window.__webtiqu_injected) {{
                                     window.__webtiqu_injected = true;
@@ -245,10 +246,13 @@ class PlaywrightWorker(QThread):
                                     function getRealElementFromPoint(x, y) {{
                                         let els = document.elementsFromPoint(x, y);
                                         for(let el of els) {{
+                                            // 跳过自己的高亮框、跳过 HTML/BODY
                                             if(el.id === 'webtiqu-ghost-highlighter' || el.tagName === 'HTML' || el.tagName === 'BODY') continue;
+                                            
+                                            // 跳过那些宽高铺满全屏的隐形拦截层 (宽高度极大的)
                                             let rect = el.getBoundingClientRect();
                                             let isFullScreen = (rect.width > window.innerWidth * 0.8 && rect.height > window.innerHeight * 0.8);
-                                            if(!isFullScreen) return el; 
+                                            if(!isFullScreen) return el; // 找到第一个非全屏遮罩的业务节点
                                         }}
                                         return document.body;
                                     }}
@@ -260,19 +264,22 @@ class PlaywrightWorker(QThread):
                                         }}
                                     }}, true);
 
-                                    // 【核心修复：将拦截封杀与数据抓取合二为一】
-                                    const blockEvents = ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup'];
+                                    const blockEvents = ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click'];
                                     blockEvents.forEach(evtName => {{
                                         document.addEventListener(evtName, (e) => {{
-                                            if(window.__webtiqu_picking) {{
-                                                // 无论什么事件，先掐死，防止 React 响应
+                                            // 如果处于拾取状态，或者处于抓取后的500ms封印期内，强行拦截！
+                                            if(window.__webtiqu_picking || Date.now() < window.__webtiqu_block_until) {{
                                                 e.preventDefault(); 
                                                 e.stopPropagation(); 
                                                 e.stopImmediatePropagation();
                                                 
-                                                // 只在 mousedown 瞬间进行一次抓取
-                                                if (evtName === 'mousedown') {{
-                                                    hlBox.style.display = 'none'; // 隐藏高亮框
+                                                // 兼容 pointerdown 先于 mousedown 触发的浏览器特性
+                                                if (window.__webtiqu_picking && (evtName === 'pointerdown' || evtName === 'mousedown')) {{
+                                                    
+                                                    // 立即解除拾取状态，并开启 500ms 伴生事件封印护盾
+                                                    window.__webtiqu_picking = false;
+                                                    window.__webtiqu_block_until = Date.now() + 500;
+                                                    hlBox.style.display = 'none'; 
                                                     
                                                     try {{
                                                         let htmlToSend = "";
@@ -301,12 +308,13 @@ class PlaywrightWorker(QThread):
                                                                 let elHtml = el.outerHTML || "";
                                                                 if (elHtml.length > 2000) elHtml = elHtml.substring(0, 2000) + "...(截断)";
                                                                 contextHtml.push(`【标签: ${{el.tagName}} | ID: ${{el.id || '无'}} | Class: ${{el.className || '无'}}】:\\n${{elHtml}}`);
-                                                                if(contextHtml.length >= 4) break; 
+                                                                if(contextHtml.length >= 4) break; // 最多取4层
                                                             }}
                                                             htmlToSend = "【⚡ 深度穿透模式抓取上下文】\\n\\n" + contextHtml.join("\\n\\n");
                                                             path = "z_axis_penetration";
                                                         }} else {{
                                                             let bestEl = findBestContainer(realTarget); 
+                                                            
                                                             htmlToSend = bestEl.outerHTML || "";
                                                             if(htmlToSend.length > 4000) htmlToSend = htmlToSend.substring(0, 4000) + "...(截断)";
                                                             
@@ -327,15 +335,9 @@ class PlaywrightWorker(QThread):
                                                                 if(parts.length > 0) path = '/' + parts.join('/');
                                                             }}
                                                         }}
-                                                        
-                                                        // 发送数据给 Python 后台
                                                         console.log("WEBTiqu_DATA|" + path + "|" + htmlToSend);
-                                                        
-                                                        // 本地立即强制关闭拾取状态，完美完成一次击杀
-                                                        window.__webtiqu_picking = false;
                                                     }} catch(err) {{
                                                         console.log("WEBTiqu_DATA|ERROR|" + err.message);
-                                                        window.__webtiqu_picking = false;
                                                     }}
                                                 }}
                                             }}
