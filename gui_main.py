@@ -548,9 +548,10 @@ class WebTiquConsole(QMainWindow):
         
         status_bar_lay.addWidget(self.status_btn)
         status_bar_lay.addStretch()
+        # 核心修改 1：将“强制绑定”按钮放到“扫描浏览器网页”前面
+        status_bar_lay.addWidget(self.btn_bind_action)
         status_bar_lay.addWidget(self.btn_refresh_pages)
         status_bar_lay.addWidget(self.combo_pages, stretch=1)
-        status_bar_lay.addWidget(self.btn_bind_action)
         main_layout.addLayout(status_bar_lay)
 
     def init_collect_tab(self, parent, status_filter):
