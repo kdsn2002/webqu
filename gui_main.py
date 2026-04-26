@@ -1462,12 +1462,20 @@ class WebTiquConsole(QMainWindow):
                         failed_items.append(mode_cn)
                         
                 if not is_perfect:
-                    QMessageBox.warning(hdlg, "拒收", f"当前控件类型为 [{getattr(t, 'type', '未知')}]。\n系统要求该类型的硬指标 ({', '.join(hard_checks)}) 必须全部通过！\n\n当前以下项未通过：\n{', '.join(failed_items)}\n\n资产库拒收未完美通过的半成品！")
-                    return
+                    ans = QMessageBox.warning(hdlg, "硬指标未达标", f"当前控件类型为 [{getattr(t, 'type', '未知')}]。\n系统认定该类型的硬指标 ({', '.join(hard_checks)}) 必须全部通过！\n\n当前以下项未通过：\n{', '.join(failed_items)}\n\n是否无视系统警告，强行作为特例强制入库？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                    if ans != QMessageBox.StandardButton.Yes:
+                        return
                 
+                # 执行封存入资产库
                 if self.db.save_final_asset(t.name, p_key, state['sel'], edit_js.toPlainText()):
-                    QMessageBox.information(hdlg, "收容成功", f"🎉 [{t.name}] 的专属选择器和脚本已强绑定并封存为最终资产！")
+                    # 【核心修复】：入库成功后，立即从流水线任务负载中剔除该控件，消除积压
+                    self.payload.tasks = [tk for tk in self.payload.tasks if tk.id != t.id]
+                    self.db.save_payload(self.payload)
+                    self.refresh_lists()
+                    
+                    QMessageBox.information(hdlg, "收容成功", f"🎉 [{t.name}] 的成果已封存入库，该任务已从流水线自动清除！")
                     hdlg.accept()
+                    dlg.accept() # 既然该任务已从流水线消除，验收详情窗口也一并关闭
                 else:
                     QMessageBox.critical(hdlg, "失败", "存入数据库时发生异常。")
 
