@@ -624,14 +624,15 @@ class WebTiquConsole(QMainWindow):
 
     def init_result_tab(self):
         lay = QVBoxLayout(self.tab_result)
-        lbl = QLabel("📌 这里是已强绑定并封存的【最终资产大盘】。按时间倒序排列，不予删除。可分别复制各字段内容。")
+        lbl = QLabel("📌 这里是已强绑定并封存的【最终资产大盘】。按时间倒序排列，不予删除。")
         lbl.setStyleSheet("color: #2e7d32; font-weight: bold; font-size: 13px;")
         lay.addWidget(lbl)
         
-        self.table_result = QTableWidget(0, 7)
-        self.table_result.setHorizontalHeaderLabels(["生成时间", "控件名称", "归属 (Profile)", "钥匙 (Selector)", "复制钥匙", "复制JS脚本", "复制全案"])
+        self.table_result = QTableWidget(0, 6)
+        self.table_result.setHorizontalHeaderLabels(["生成时间", "控件名(双击)", "归属方案", "钥匙 (双击/按钮)", "脚本 (双击/按钮)", "操作"])
         self.table_result.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_result.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table_result.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table_result.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_result.verticalHeader().setVisible(False)
         lay.addWidget(self.table_result)
@@ -686,6 +687,22 @@ class WebTiquConsole(QMainWindow):
         final_assets = self.db.get_final_assets()
         c_passed = len(final_assets)
         if getattr(self, "table_result", None):
+            
+            def on_res_double_click(row, col):
+                if col == 1:
+                    QApplication.clipboard().setText(final_assets[row].get("task_name", ""))
+                    self.update_status("✅ 已双击复制控件名称！", "green")
+                elif col == 3:
+                    QApplication.clipboard().setText(final_assets[row].get("selector", ""))
+                    self.update_status("✅ 已双击复制钥匙！", "green")
+                elif col == 4:
+                    QApplication.clipboard().setText(final_assets[row].get("script_content", ""))
+                    self.update_status("✅ 已双击复制专属脚本！", "green")
+
+            try: self.table_result.cellDoubleClicked.disconnect() 
+            except: pass
+            self.table_result.cellDoubleClicked.connect(on_res_double_click)
+
             for item in final_assets:
                 r = self.table_result.rowCount()
                 self.table_result.insertRow(r)
@@ -695,22 +712,47 @@ class WebTiquConsole(QMainWindow):
                     it.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
                     return it
                     
+                # 0: 时间
                 self.table_result.setItem(r, 0, make_item(item.get("created_at", "")))
-                self.table_result.setItem(r, 1, make_item(item.get("task_name", "")))
+                
+                # 1: 控件名称
+                name_item = make_item(item.get("task_name", ""))
+                name_item.setToolTip("双击可直接复制")
+                self.table_result.setItem(r, 1, name_item)
+                
+                # 2: Profile
                 self.table_result.setItem(r, 2, make_item(item.get("profile_key", "")))
-                self.table_result.setItem(r, 3, make_item(item.get("selector", "")))
                 
-                btn_copy_sel = QPushButton("📋 钥匙")
-                btn_copy_sel.clicked.connect(lambda chk, txt=item.get("selector", ""): [QApplication.clipboard().setText(txt), self.update_status("✅ 已复制钥匙", "green")])
-                self.table_result.setCellWidget(r, 4, btn_copy_sel)
+                # 3: 钥匙
+                sel_widget = QWidget(); sel_lay = QHBoxLayout(sel_widget); sel_lay.setContentsMargins(4, 2, 4, 2)
+                raw_sel = item.get("selector", "")
+                sel_lbl = QLabel(raw_sel[:40] + "..." if len(raw_sel) > 40 else raw_sel)
+                sel_btn = QPushButton("📋")
+                sel_btn.setFixedWidth(36)
+                sel_btn.setStyleSheet("background-color: #e0f7fa; border-radius: 4px; padding: 2px;")
+                sel_btn.clicked.connect(lambda chk, txt=raw_sel: [QApplication.clipboard().setText(txt), self.update_status("✅ 已复制钥匙", "green")])
+                sel_lay.addWidget(sel_lbl, stretch=1); sel_lay.addWidget(sel_btn)
+                self.table_result.setCellWidget(r, 3, sel_widget)
 
-                btn_copy_scr = QPushButton("📋 JS脚本")
-                btn_copy_scr.clicked.connect(lambda chk, txt=item.get("script_content", ""): [QApplication.clipboard().setText(txt), self.update_status("✅ 已复制脚本", "green")])
-                self.table_result.setCellWidget(r, 5, btn_copy_scr)
+                # 4: 脚本
+                scr_widget = QWidget(); scr_lay = QHBoxLayout(scr_widget); scr_lay.setContentsMargins(4, 2, 4, 2)
+                raw_scr = item.get("script_content", "")
+                scr_preview = raw_scr.replace('\n', ' ')
+                scr_lbl = QLabel(scr_preview[:40] + "..." if len(scr_preview) > 40 else scr_preview)
+                scr_btn = QPushButton("📋")
+                scr_btn.setFixedWidth(36)
+                scr_btn.setStyleSheet("background-color: #f3e5f5; border-radius: 4px; padding: 2px;")
+                scr_btn.clicked.connect(lambda chk, txt=raw_scr: [QApplication.clipboard().setText(txt), self.update_status("✅ 已复制脚本", "green")])
+                scr_lay.addWidget(scr_lbl, stretch=1); scr_lay.addWidget(scr_btn)
+                self.table_result.setCellWidget(r, 4, scr_widget)
                 
-                btn_copy_all = QPushButton("📦 完整JSON")
-                btn_copy_all.clicked.connect(lambda chk, val=item: [QApplication.clipboard().setText(json.dumps(val, ensure_ascii=False, indent=2)), self.update_status("✅ 已复制完整资产JSON", "green")])
-                self.table_result.setCellWidget(r, 6, btn_copy_all)
+                # 5: 操作 (打回重验)
+                btn_reverify = QPushButton("⬇️ 打回重验")
+                btn_reverify.setStyleSheet("background-color: #fff9c4; font-weight: bold;")
+                def make_reverify(ast):
+                    return lambda: self.reverify_asset(ast)
+                btn_reverify.clicked.connect(make_reverify(item))
+                self.table_result.setCellWidget(r, 5, btn_reverify)
 
         for t in tables:
             if t: t.resizeRowsToContents(); t.blockSignals(False)
@@ -720,6 +762,26 @@ class WebTiquConsole(QMainWindow):
         self.tabs.setTabText(1, f"🔬 控件验收 ({c_verifying})")
         self.tabs.setTabText(2, f"🏆 采集结果 ({c_passed})")
         self.tabs.setTabText(3, f"📦 批量采集 ({c_batch})")
+
+    def reverify_asset(self, asset):
+        new_task = Task(
+            id=f"rev_{time.time()}",
+            name=asset.get("task_name", "重验控件"),
+            hint="自资产库打回重验",
+            raw_path=asset.get("selector", ""),
+            final_selector=asset.get("selector", ""),
+            status="verifying",
+            type="其他",
+            role=asset.get("profile_key", "").split('.')[-1] if "." in asset.get("profile_key", "") else "其他",
+            verify_mode="exists",
+            collect_method="重验",
+            checked=True
+        )
+        self.payload.tasks.append(new_task)
+        self.db.save_payload(self.payload)
+        self.tabs.setCurrentIndex(1) # 直接跳转到验收页
+        self.update_status(f"✅ 资产 [{new_task.name}] 已打回验收车间！", "green")
+        QMessageBox.information(self, "重验准备就绪", f"该资产已转换回验证任务并放入【控件验收】车间！\n请点击“🧪 透明验收”测试旧钥匙是否依然有效。")
 
     def _add_row(self, table, t, info):
         r = table.rowCount(); table.insertRow(r)
