@@ -1407,7 +1407,7 @@ class WebTiquConsole(QMainWindow):
         # 【核心落地 2：资产大盘展示与存入判定】
         def show_final_assets():
             hdlg = QDialog(dlg)
-            hdlg.setWindowTitle("🏆 最终验证通过资产大盘")
+            hdlg.setWindowTitle("🏆 最终验证通过资产大盘 (纯净提纯版)")
             hdlg.resize(950, 550)
             hlay = QVBoxLayout(hdlg)
             
@@ -1420,8 +1420,7 @@ class WebTiquConsole(QMainWindow):
                 p_key = get_current_profile_key()
                 profile = VALIDATION_PROFILES.get(p_key, {})
                 
-                # 【核心修复：智能类型降维】
-                # 只有在明确配置了方案时，才用方案的硬指标；否则根据控件类型动态推断最合理的底线
+                # 智能兜底降维逻辑
                 if "hard_checks" in profile:
                     hard_checks = profile["hard_checks"]
                 else:
@@ -1431,10 +1430,8 @@ class WebTiquConsole(QMainWindow):
                     elif "按钮" in c_type or "button" in c_type or "触发" in c_type:
                         hard_checks = ["exists", "visible", "clickable"]
                     elif "文本" in c_type or "标签" in c_type or "text" in c_type or "label" in c_type:
-                        # 对于纯展示节点，只要求存在且可见，甚至不需要 text_readable (因为有些是图文标签)
                         hard_checks = ["exists", "visible"]
                     else:
-                        # 对于未知类型，采用最宽松的标准，只要能定位到就算成功，把判断权交给用户
                         hard_checks = ["exists"]
                 
                 is_perfect = True
@@ -1452,7 +1449,6 @@ class WebTiquConsole(QMainWindow):
                     QMessageBox.warning(hdlg, "拒收", f"当前控件类型为 [{getattr(t, 'type', '未知')}]。\n系统要求该类型的硬指标 ({', '.join(hard_checks)}) 必须全部通过！\n\n当前以下项未通过：\n{', '.join(failed_items)}\n\n资产库拒收未完美通过的半成品！")
                     return
                 
-                # 开始存入
                 if self.db.save_final_asset(t.name, p_key, state['sel'], edit_js.toPlainText()):
                     QMessageBox.information(hdlg, "收容成功", f"🎉 [{t.name}] 的专属选择器和脚本已强绑定并封存为最终资产！")
                     hdlg.accept()
@@ -1462,56 +1458,64 @@ class WebTiquConsole(QMainWindow):
             btn_save_curr.clicked.connect(do_verify_and_save)
             hlay.addWidget(btn_save_curr)
             
-            table = QTableWidget(0, 5)
-            table.setHorizontalHeaderLabels(["生成时间", "控件名称", "归属 (Profile)", "钥匙 (Selector)", "操作"])
+            # 【核心修复：精简为纯粹的 4 列弹药库】
+            table = QTableWidget(0, 4)
+            table.setHorizontalHeaderLabels(["生成时间", "控件名称", "钥匙 (双击/按钮 复制)", "脚本 (双击/按钮 复制)"])
             table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
             table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
             table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-            table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
             table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             
-            for item in assets:
+            # 支持双击直接复制完整内容
+            def on_double_click(row, col):
+                if col == 2:
+                    QApplication.clipboard().setText(assets[row].get("selector", ""))
+                    self.update_status("✅ 已双击复制钥匙！", "green")
+                elif col == 3:
+                    QApplication.clipboard().setText(assets[row].get("script_content", ""))
+                    self.update_status("✅ 已双击复制专属脚本！", "green")
+
+            table.cellDoubleClicked.connect(on_double_click)
+            
+            for i, item in enumerate(assets):
                 row = table.rowCount()
                 table.insertRow(row)
+                
                 table.setItem(row, 0, QTableWidgetItem(item.get("created_at", "")))
                 table.setItem(row, 1, QTableWidgetItem(item.get("task_name", "")))
-                table.setItem(row, 2, QTableWidgetItem(item.get("profile_key", "")))
-                table.setItem(row, 3, QTableWidgetItem(item.get("selector", "")))
                 
-                btn_lay = QHBoxLayout()
-                btn_lay.setContentsMargins(0, 0, 0, 0)
+                # 嵌套内嵌按钮：钥匙列
+                sel_widget = QWidget()
+                sel_lay = QHBoxLayout(sel_widget)
+                sel_lay.setContentsMargins(4, 2, 4, 2)
+                raw_sel = item.get("selector", "")
+                sel_lbl = QLabel(raw_sel[:40] + "..." if len(raw_sel) > 40 else raw_sel)
+                sel_btn = QPushButton("📋")
+                sel_btn.setFixedWidth(36)
+                sel_btn.setStyleSheet("background-color: #e0f7fa; border-radius: 4px; padding: 4px;")
+                sel_btn.clicked.connect(lambda chk, txt=raw_sel: [QApplication.clipboard().setText(txt), self.update_status("✅ 已复制钥匙", "green")])
+                sel_lay.addWidget(sel_lbl, stretch=1)
+                sel_lay.addWidget(sel_btn)
+                table.setCellWidget(row, 2, sel_widget)
                 
-                btn_load = QPushButton("⬇️ 载入")
-                def make_load(val_sel, val_script):
-                    return lambda: [
-                        state.update({"sel": val_sel}),
-                        edit_js.setPlainText(val_script),
-                        QMessageBox.information(hdlg, "加载成功", "历史资产钥匙与脚本已热加载！"),
-                        hdlg.accept()
-                    ]
-                btn_load.clicked.connect(make_load(item.get("selector", ""), item.get("script_content", "")))
-                
-                btn_copy = QPushButton("📋 对接GPT")
-                def make_copy(val):
-                    return lambda: [
-                        QApplication.clipboard().setText(json.dumps(val, ensure_ascii=False, indent=2)),
-                        QMessageBox.information(hdlg, "已复制", "单条资产标准 JSON 已置入剪贴板，可直接发给 GPT。")
-                    ]
-                btn_copy.clicked.connect(make_copy(item))
-                
-                cell_widget = QWidget()
-                cell_widget.setLayout(btn_lay)
-                btn_lay.addWidget(btn_load)
-                btn_lay.addWidget(btn_copy)
-                table.setCellWidget(row, 4, cell_widget)
+                # 嵌套内嵌按钮：脚本列
+                scr_widget = QWidget()
+                scr_lay = QHBoxLayout(scr_widget)
+                scr_lay.setContentsMargins(4, 2, 4, 2)
+                raw_scr = item.get("script_content", "")
+                scr_preview = raw_scr.replace('\n', ' ')
+                scr_lbl = QLabel(scr_preview[:40] + "..." if len(scr_preview) > 40 else scr_preview)
+                scr_btn = QPushButton("📋")
+                scr_btn.setFixedWidth(36)
+                scr_btn.setStyleSheet("background-color: #f3e5f5; border-radius: 4px; padding: 4px;")
+                scr_btn.clicked.connect(lambda chk, txt=raw_scr: [QApplication.clipboard().setText(txt), self.update_status("✅ 已复制专属脚本", "green")])
+                scr_lay.addWidget(scr_lbl, stretch=1)
+                scr_lay.addWidget(scr_btn)
+                table.setCellWidget(row, 3, scr_widget)
                 
             if table.rowCount() == 0: hlay.addWidget(QLabel("暂无已封存的最终资产。"))
             hlay.addWidget(table)
-            
-            btn_copy_all = QPushButton("📋 将全盘资产导出为 JSON 给 GPT")
-            btn_copy_all.clicked.connect(lambda: QApplication.clipboard().setText(json.dumps(assets, ensure_ascii=False, indent=2)))
-            hlay.addWidget(btn_copy_all)
             
             hdlg.exec()
 
