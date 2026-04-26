@@ -594,13 +594,6 @@ class WebTiquConsole(QMainWindow):
     def init_verify_tab(self):
         lay = QVBoxLayout(self.tab_verify)
         
-        ai_lay = QHBoxLayout()
-        btn_ai = QPushButton("🤖 1. 呼叫 DeepSeek 提炼勾选控件")
-        btn_ai.setStyleSheet("background-color: #e1bee7; font-weight: bold; padding: 10px; font-size: 14px;")
-        btn_ai.clicked.connect(self.call_verify_ai)
-        ai_lay.addWidget(btn_ai)
-        lay.addLayout(ai_lay)
-        
         self.table_verify = QTableWidget(0, 7)
         self.table_verify.setHorizontalHeaderLabels(["☑", "态", "节点信息", "改", "🧪 2. 透明验收", "↩️ 打回采集", "❌ 丢弃废案"])
         self.table_verify.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -612,6 +605,14 @@ class WebTiquConsole(QMainWindow):
         self.table_verify.verticalHeader().setVisible(False)
         self.table_verify.itemChanged.connect(lambda item: self.on_table_item_changed(item, self.table_verify))
         lay.addWidget(self.table_verify)
+
+        # AI 按钮移至表格下方
+        ai_lay = QHBoxLayout()
+        btn_ai = QPushButton("🤖 1. 呼叫 DeepSeek 提炼勾选控件")
+        btn_ai.setStyleSheet("background-color: #e1bee7; font-weight: bold; padding: 10px; font-size: 14px;")
+        btn_ai.clicked.connect(self.call_verify_ai)
+        ai_lay.addWidget(btn_ai)
+        lay.addLayout(ai_lay)
 
     def handle_tab_change(self, idx):
         self.refresh_lists()
@@ -1424,8 +1425,8 @@ class WebTiquConsole(QMainWindow):
         # 【核心落地 2：资产大盘展示与存入判定】
         def show_final_assets():
             hdlg = QDialog(dlg)
-            hdlg.setWindowTitle("🏆 最终验证通过资产大盘 (纯净提纯版)")
-            hdlg.resize(950, 550)
+            hdlg.setWindowTitle("🏆 最终验证通过资产大盘 (支持重验版)")
+            hdlg.resize(1050, 550) 
             hlay = QVBoxLayout(hdlg)
             
             assets = self.db.get_final_assets()
@@ -1437,7 +1438,6 @@ class WebTiquConsole(QMainWindow):
                 p_key = get_current_profile_key()
                 profile = VALIDATION_PROFILES.get(p_key, {})
                 
-                # 智能兜底降维逻辑
                 if "hard_checks" in profile:
                     hard_checks = profile["hard_checks"]
                 else:
@@ -1467,34 +1467,34 @@ class WebTiquConsole(QMainWindow):
                     if ans != QMessageBox.StandardButton.Yes:
                         return
                 
-                # 执行封存入资产库
                 if self.db.save_final_asset(t.name, p_key, state['sel'], edit_js.toPlainText()):
-                    # 【核心修复】：入库成功后，立即从流水线任务负载中剔除该控件，消除积压
                     self.payload.tasks = [tk for tk in self.payload.tasks if tk.id != t.id]
                     self.db.save_payload(self.payload)
                     self.refresh_lists()
-                    
                     QMessageBox.information(hdlg, "收容成功", f"🎉 [{t.name}] 的成果已封存入库，该任务已从流水线自动清除！")
                     hdlg.accept()
-                    dlg.accept() # 既然该任务已从流水线消除，验收详情窗口也一并关闭
+                    dlg.accept() 
                 else:
                     QMessageBox.critical(hdlg, "失败", "存入数据库时发生异常。")
 
             btn_save_curr.clicked.connect(do_verify_and_save)
             hlay.addWidget(btn_save_curr)
             
-            # 【核心修复：精简为纯粹的 4 列弹药库】
-            table = QTableWidget(0, 4)
-            table.setHorizontalHeaderLabels(["生成时间", "控件名称", "钥匙 (双击/按钮 复制)", "脚本 (双击/按钮 复制)"])
+            # 【核心扩展：强制改为 5 列，包含重验按钮】
+            table = QTableWidget(0, 5)
+            table.setHorizontalHeaderLabels(["生成时间", "控件名称(双击)", "钥匙 (双击/按钮)", "脚本 (双击/按钮)", "操作"])
             table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
             table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
             table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
             table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
             table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             
-            # 支持双击直接复制完整内容
             def on_double_click(row, col):
-                if col == 2:
+                if col == 1:
+                    QApplication.clipboard().setText(assets[row].get("task_name", ""))
+                    self.update_status("✅ 已双击复制控件名称！", "green")
+                elif col == 2:
                     QApplication.clipboard().setText(assets[row].get("selector", ""))
                     self.update_status("✅ 已双击复制钥匙！", "green")
                 elif col == 3:
@@ -1508,9 +1508,11 @@ class WebTiquConsole(QMainWindow):
                 table.insertRow(row)
                 
                 table.setItem(row, 0, QTableWidgetItem(item.get("created_at", "")))
-                table.setItem(row, 1, QTableWidgetItem(item.get("task_name", "")))
                 
-                # 嵌套内嵌按钮：钥匙列
+                name_item = QTableWidgetItem(item.get("task_name", ""))
+                name_item.setToolTip("双击可直接复制")
+                table.setItem(row, 1, name_item)
+                
                 sel_widget = QWidget()
                 sel_lay = QHBoxLayout(sel_widget)
                 sel_lay.setContentsMargins(4, 2, 4, 2)
@@ -1524,7 +1526,6 @@ class WebTiquConsole(QMainWindow):
                 sel_lay.addWidget(sel_btn)
                 table.setCellWidget(row, 2, sel_widget)
                 
-                # 嵌套内嵌按钮：脚本列
                 scr_widget = QWidget()
                 scr_lay = QHBoxLayout(scr_widget)
                 scr_lay.setContentsMargins(4, 2, 4, 2)
@@ -1538,10 +1539,27 @@ class WebTiquConsole(QMainWindow):
                 scr_lay.addWidget(scr_lbl, stretch=1)
                 scr_lay.addWidget(scr_btn)
                 table.setCellWidget(row, 3, scr_widget)
+
+                # 新增操作列：重验载入
+                op_widget = QWidget()
+                op_lay = QHBoxLayout(op_widget)
+                op_lay.setContentsMargins(4, 2, 4, 2)
+                btn_reverify = QPushButton("⬇️ 载入重验")
+                btn_reverify.setStyleSheet("background-color: #fff9c4; font-weight: bold; border-radius: 4px; padding: 4px 8px;")
+                
+                def make_reverify(val_sel, val_script):
+                    return lambda: [
+                        state.update({"sel": val_sel}),
+                        edit_js.setPlainText(val_script),
+                        QMessageBox.information(hdlg, "载入成功", "该资产的钥匙和脚本已覆盖到当前验收控制台！\n请关闭此窗口并点击左下角的【✅ 验收】进行重验。"),
+                        hdlg.accept()
+                    ]
+                btn_reverify.clicked.connect(make_reverify(raw_sel, raw_scr))
+                op_lay.addWidget(btn_reverify)
+                table.setCellWidget(row, 4, op_widget)
                 
             if table.rowCount() == 0: hlay.addWidget(QLabel("暂无已封存的最终资产。"))
             hlay.addWidget(table)
-            
             hdlg.exec()
 
         btn_history.clicked.connect(show_history)
