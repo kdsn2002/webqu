@@ -1419,18 +1419,37 @@ class WebTiquConsole(QMainWindow):
             def do_verify_and_save():
                 p_key = get_current_profile_key()
                 profile = VALIDATION_PROFILES.get(p_key, {})
-                hard_checks = profile.get("hard_checks", ["exists", "visible", "clickable", "editable", "text_readable"])
+                
+                # 【核心修复：智能类型降维】
+                # 只有在明确配置了方案时，才用方案的硬指标；否则根据控件类型动态推断最合理的底线
+                if "hard_checks" in profile:
+                    hard_checks = profile["hard_checks"]
+                else:
+                    c_type = str(t.type).lower() if hasattr(t, 'type') and t.type else ""
+                    if "输入" in c_type or "文本区" in c_type or "input" in c_type:
+                        hard_checks = ["exists", "visible", "editable"]
+                    elif "按钮" in c_type or "button" in c_type or "触发" in c_type:
+                        hard_checks = ["exists", "visible", "clickable"]
+                    elif "文本" in c_type or "标签" in c_type or "text" in c_type or "label" in c_type:
+                        # 对于纯展示节点，只要求存在且可见，甚至不需要 text_readable (因为有些是图文标签)
+                        hard_checks = ["exists", "visible"]
+                    else:
+                        # 对于未知类型，采用最宽松的标准，只要能定位到就算成功，把判断权交给用户
+                        hard_checks = ["exists"]
                 
                 is_perfect = True
+                failed_items = []
                 for i in range(table_modes.rowCount()):
                     mode_en = table_modes.item(i, 0).data(Qt.ItemDataRole.UserRole)
+                    mode_cn = table_modes.item(i, 0).text()
                     status_text = table_modes.item(i, 1).text()
+                    
                     if mode_en in hard_checks and "✅" not in status_text:
                         is_perfect = False
-                        break
+                        failed_items.append(mode_cn)
                         
                 if not is_perfect:
-                    QMessageBox.warning(hdlg, "拒收", f"当前控制台左侧的硬指标({','.join(hard_checks)})未全部 ✅ 通过！\n资产库拒收未完美通过的半成品！")
+                    QMessageBox.warning(hdlg, "拒收", f"当前控件类型为 [{getattr(t, 'type', '未知')}]。\n系统要求该类型的硬指标 ({', '.join(hard_checks)}) 必须全部通过！\n\n当前以下项未通过：\n{', '.join(failed_items)}\n\n资产库拒收未完美通过的半成品！")
                     return
                 
                 # 开始存入
