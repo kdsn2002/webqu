@@ -250,3 +250,19 @@ class TaskDBManager:
             except Exception:
                 pass
             return []
+
+    def delete_final_asset(self, asset_id):
+        try:
+            conn = sqlite3.connect(self.db_name)
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM final_verified_assets WHERE id = ?', (asset_id,))
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            print(f"删除最终资产失败: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
