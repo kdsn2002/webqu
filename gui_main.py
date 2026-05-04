@@ -225,7 +225,6 @@ class PlaywrightWorker(QThread):
                                 if (!window.__webtiqu_injected) {{
                                     window.__webtiqu_injected = true;
                                     
-                                    // 独立的高亮 SVG 遮罩层，绝对不修改原 DOM 样式
                                     let hlBox = document.createElement('div');
                                     hlBox.id = 'webtiqu-ghost-highlighter';
                                     hlBox.style.cssText = 'position:fixed; pointer-events:none; z-index:2147483647; transition:all 0.1s ease; display:none; background:rgba(255,0,0,0.1); border:2px solid red;';
@@ -243,23 +242,41 @@ class PlaywrightWorker(QThread):
                                         hlBox.style.background = window.__webtiqu_penetrate ? 'rgba(128,0,128,0.1)' : 'rgba(255,0,0,0.1)';
                                     }}
 
-                                    function getRealElementFromPoint(x, y) {{
+                                    // 核心修复：终极滤渣算法 (无视透明遮罩、跳过纯视觉标签)
+                                    function get_real_target_ignoring_ghosts(x, y) {{
                                         let els = document.elementsFromPoint(x, y);
-                                        for(let el of els) {{
-                                            // 跳过自己的高亮框、跳过 HTML/BODY
-                                            if(el.id === 'webtiqu-ghost-highlighter' || el.tagName === 'HTML' || el.tagName === 'BODY') continue;
+                                        let candidate = document.body;
+                                        
+                                        for(let i = 0; i < els.length; i++) {{
+                                            let el = els[i];
+                                            let tag = el.tagName.toLowerCase();
                                             
-                                            // 跳过那些宽高铺满全屏的隐形拦截层 (宽高度极大的)
+                                            if(el.id === 'webtiqu-ghost-highlighter' || tag === 'html' || tag === 'body') continue;
+                                            
+                                            // 跳过全屏透明遮罩
                                             let rect = el.getBoundingClientRect();
                                             let isFullScreen = (rect.width > window.innerWidth * 0.8 && rect.height > window.innerHeight * 0.8);
-                                            if(!isFullScreen) return el; // 找到第一个非全屏遮罩的业务节点
+                                            if(isFullScreen) continue;
+                                            
+                                            // 跳过纯视觉标签 (svg系列、无文字的span)
+                                            if (['svg', 'path', 'use', 'g'].includes(tag)) continue;
+                                            if (tag === 'span' && !el.innerText.trim()) continue;
+                                            
+                                            // 如果碰到极其明确的交互节点，直接命中！
+                                            if (['button', 'a', 'input', 'textarea', 'select'].includes(tag) || 
+                                                el.hasAttribute('role') || el.hasAttribute('data-testid')) {{
+                                                return el;
+                                            }}
+                                            
+                                            // 记录第一个非过滤类的元素作为兜底
+                                            if(candidate === document.body) candidate = el;
                                         }}
-                                        return document.body;
+                                        return candidate;
                                     }}
 
                                     document.addEventListener('mousemove', (e) => {{
                                         if(window.__webtiqu_picking) {{
-                                            let realTarget = getRealElementFromPoint(e.clientX, e.clientY);
+                                            let realTarget = get_real_target_ignoring_ghosts(e.clientX, e.clientY);
                                             updateGhostBox(realTarget);
                                         }}
                                     }}, true);
@@ -267,16 +284,10 @@ class PlaywrightWorker(QThread):
                                     const blockEvents = ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click'];
                                     blockEvents.forEach(evtName => {{
                                         document.addEventListener(evtName, (e) => {{
-                                            // 如果处于拾取状态，或者处于抓取后的500ms封印期内，强行拦截！
                                             if(window.__webtiqu_picking || Date.now() < window.__webtiqu_block_until) {{
-                                                e.preventDefault(); 
-                                                e.stopPropagation(); 
-                                                e.stopImmediatePropagation();
+                                                e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
                                                 
-                                                // 兼容 pointerdown 先于 mousedown 触发的浏览器特性
                                                 if (window.__webtiqu_picking && (evtName === 'pointerdown' || evtName === 'mousedown')) {{
-                                                    
-                                                    // 立即解除拾取状态，并开启 500ms 伴生事件封印护盾
                                                     window.__webtiqu_picking = false;
                                                     window.__webtiqu_block_until = Date.now() + 500;
                                                     hlBox.style.display = 'none'; 
@@ -284,21 +295,6 @@ class PlaywrightWorker(QThread):
                                                     try {{
                                                         let htmlToSend = "";
                                                         let path = "";
-                                                        let realTarget = getRealElementFromPoint(e.clientX, e.clientY);
-                                                        
-                                                        function findBestContainer(startEl) {{
-                                                            let curr = startEl;
-                                                            let maxDepth = 6; 
-                                                            let depth = 0;
-                                                            while(curr && curr !== document.body && curr !== document.documentElement && depth < maxDepth) {{
-                                                                if (curr.hasAttribute('data-testid') || curr.hasAttribute('role') || (curr.hasAttribute('aria-label') && curr.getAttribute('aria-label').length > 2)) {{
-                                                                    return curr; 
-                                                                }}
-                                                                curr = curr.parentElement;
-                                                                depth++;
-                                                            }}
-                                                            return startEl; 
-                                                        }}
 
                                                         if (window.__webtiqu_penetrate) {{
                                                             let elements = document.elementsFromPoint(e.clientX, e.clientY);
@@ -308,12 +304,12 @@ class PlaywrightWorker(QThread):
                                                                 let elHtml = el.outerHTML || "";
                                                                 if (elHtml.length > 2000) elHtml = elHtml.substring(0, 2000) + "...(截断)";
                                                                 contextHtml.push(`【标签: ${{el.tagName}} | ID: ${{el.id || '无'}} | Class: ${{el.className || '无'}}】:\\n${{elHtml}}`);
-                                                                if(contextHtml.length >= 4) break; // 最多取4层
+                                                                if(contextHtml.length >= 6) break; // 穿透模式提取前6层
                                                             }}
                                                             htmlToSend = "【⚡ 深度穿透模式抓取上下文】\\n\\n" + contextHtml.join("\\n\\n");
                                                             path = "z_axis_penetration";
                                                         }} else {{
-                                                            let bestEl = findBestContainer(realTarget); 
+                                                            let bestEl = get_real_target_ignoring_ghosts(e.clientX, e.clientY);
                                                             
                                                             htmlToSend = bestEl.outerHTML || "";
                                                             if(htmlToSend.length > 4000) htmlToSend = htmlToSend.substring(0, 4000) + "...(截断)";
@@ -321,6 +317,8 @@ class PlaywrightWorker(QThread):
                                                             path = bestEl.tagName.toLowerCase();
                                                             if (bestEl.id) {{
                                                                 path = '//*[@id="' + bestEl.id + '"]';
+                                                            }} else if (bestEl.hasAttribute('data-testid')) {{
+                                                                path = '//*[@data-testid="' + bestEl.getAttribute('data-testid') + '"]';
                                                             }} else {{
                                                                 let parts = [];
                                                                 let curr = bestEl;
@@ -518,7 +516,16 @@ class WebTiquConsole(QMainWindow):
         pick_lay = QHBoxLayout()
         self.btn_pick = QPushButton("⚪ 拾取开关：关"); self.btn_pick.setCheckable(True); self.btn_pick.toggled.connect(self.toggle_picker)
         self.btn_pause = QPushButton("⏸ 冻结网页"); self.btn_pause.setCheckable(True); self.btn_pause.toggled.connect(self.toggle_freeze)
-        pick_lay.addWidget(self.btn_pick); pick_lay.addWidget(self.btn_pause); main_layout.addLayout(pick_lay)
+        
+        # 核心恢复：找回遗失的穿透模式多选框
+        self.chk_penetrate = QCheckBox("🪟 深度穿透模式 (Z轴全抓)")
+        self.chk_penetrate.setToolTip("勾选后，拾取将无视遮罩，垂直抓取鼠标点位下方所有层级的元素")
+        self.chk_penetrate.stateChanged.connect(self.toggle_penetrate)
+        
+        pick_lay.addWidget(self.btn_pick)
+        pick_lay.addWidget(self.btn_pause)
+        pick_lay.addWidget(self.chk_penetrate)
+        main_layout.addLayout(pick_lay)
         
         status_bar_lay = QHBoxLayout()
         
@@ -1116,6 +1123,11 @@ class WebTiquConsole(QMainWindow):
         self.btn_pause.setText(text)
         self.btn_pause.setStyleSheet(f"padding: 15px; font-weight: bold; {style}")
         self.worker.cmd_queue.put(("FREEZE_PAGE", v))
+    
+    # 核心恢复：新增穿透模式状态分发方法
+    def toggle_penetrate(self, state):
+        is_pen = bool(state)
+        self.worker.cmd_queue.put(("SET_PENETRATE", is_pen))
     
     def request_page_list(self):
         if hasattr(self, 'worker') and self.worker.isRunning():
